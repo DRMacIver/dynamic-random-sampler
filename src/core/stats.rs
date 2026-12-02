@@ -245,7 +245,7 @@ pub fn likelihood_test<R: rand::Rng>(
             }
         }
 
-        let sample_variance = sample_second_moment - sample_mean * sample_mean;
+        let sample_variance = sample_mean.mul_add(-sample_mean, sample_second_moment);
 
         expected_mean += sample_mean;
         expected_variance += sample_variance.max(0.0); // Ensure non-negative due to numerical issues

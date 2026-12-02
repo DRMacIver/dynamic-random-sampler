@@ -81,7 +81,12 @@ def parse_coverage_output(lines: list[str]) -> dict[str, list[int]]:
         match = re.match(r"^(/[^:]+\.rs):\s*(.+)$", line)
         if match:
             file_path = match.group(1)
-            line_nums = [int(n.strip()) for n in match.group(2).split(",") if n.strip()]
+            line_nums: list[int] = []
+            for part in match.group(2).split(","):
+                # Entries are single lines ("120") or inclusive ranges ("193-195")
+                first, _, last = part.strip().partition("-")
+                if first:
+                    line_nums.extend(range(int(first), int(last or first) + 1))
             uncovered[file_path] = line_nums
 
     return uncovered

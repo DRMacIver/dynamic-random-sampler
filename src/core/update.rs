@@ -1903,7 +1903,7 @@ mod tests {
     fn test_log_probabilities_empty() {
         let tree = MutableTree::new(vec![]);
         let log_probs = tree.log_probabilities();
-        assert!(log_probs.is_empty());
+        assert_eq!(log_probs, Vec::<f64>::new());
     }
 
     #[test]
