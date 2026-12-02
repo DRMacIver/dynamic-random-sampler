@@ -33,14 +33,16 @@ build:
 build-release:
     uv run maturin develop --release
 
-check: lint test-cov
+check: lint lint-rust test-rust test-cov
 
 clean:
     rm -rf dist/ build/ *.egg-info/ .pytest_cache/ .coverage htmlcov/ .ruff_cache/ .cache/
     find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 
 coverage:
-    cargo +nightly llvm-cov --no-report
+    # The Python bindings (lib.rs) are excluded from Rust coverage, so build
+    # without them: test binaries then don't need to link against libpython.
+    cargo +nightly llvm-cov --no-default-features --no-report
     cargo +nightly llvm-cov report --fail-under-functions 100 --ignore-filename-regex "(lib.rs|debug.rs)"
     cargo +nightly llvm-cov report --show-missing-lines 2>&1 | python3 scripts/check_coverage.py
 
@@ -237,6 +239,9 @@ test-all:
 
 test-cov:
     uv run pytest --cov --cov-report=term-missing --cov-fail-under=100
+
+test-rust:
+    cargo test --no-default-features
 
 test-slow:
     uv run pytest -m slow

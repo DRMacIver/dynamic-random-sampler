@@ -148,13 +148,13 @@ impl MutableTree {
 
     /// Get the number of elements.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.element_log_weights.len()
     }
 
     /// Check if the tree is empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.element_log_weights.is_empty()
     }
 
@@ -166,7 +166,7 @@ impl MutableTree {
 
     /// Get the number of levels.
     #[must_use]
-    pub fn level_count(&self) -> usize {
+    pub const fn level_count(&self) -> usize {
         self.levels.len()
     }
 

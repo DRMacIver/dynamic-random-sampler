@@ -150,8 +150,12 @@ pub struct Assignment {
 ///
 /// # Returns
 ///
-/// `Ok(LikelihoodTestResult)` with the test statistics and p-value, or
-/// `Err` if assignments caused all weights to become zero during the test.
+/// A `LikelihoodTestResult` with the test statistics and p-value.
+///
+/// # Errors
+///
+/// Returns an error if the assignments cause all weights to become zero
+/// during the test.
 ///
 /// # Panics
 ///
@@ -165,7 +169,10 @@ pub fn likelihood_test<R: rand::Rng>(
     use crate::core::{sample, MutableTree};
 
     assert!(num_samples >= 100, "num_samples must be at least 100");
-    assert!(!initial_weights.is_empty(), "initial_weights cannot be empty");
+    assert!(
+        !initial_weights.is_empty(),
+        "initial_weights cannot be empty"
+    );
     assert!(
         initial_weights.iter().any(|&w| w > 0.0),
         "at least one weight must be positive"
@@ -174,7 +181,13 @@ pub fn likelihood_test<R: rand::Rng>(
     // Convert to log space
     let log_weights: Vec<f64> = initial_weights
         .iter()
-        .map(|&w| if w <= 0.0 { f64::NEG_INFINITY } else { w.log2() })
+        .map(|&w| {
+            if w <= 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                w.log2()
+            }
+        })
         .collect();
 
     let mut tree = MutableTree::new(log_weights);
@@ -227,8 +240,8 @@ pub fn likelihood_test<R: rand::Rng>(
             if log_p.is_finite() {
                 let p = log_p.exp2(); // Convert from log2 to probability
                 let log_p_nat = log_p * std::f64::consts::LN_2; // Convert to natural log
-                sample_mean += p * log_p_nat;
-                sample_second_moment += p * log_p_nat * log_p_nat;
+                sample_mean = p.mul_add(log_p_nat, sample_mean);
+                sample_second_moment = (p * log_p_nat).mul_add(log_p_nat, sample_second_moment);
             }
         }
 
@@ -239,15 +252,15 @@ pub fn likelihood_test<R: rand::Rng>(
 
         // Take a sample
         let immutable_tree = tree.as_tree();
-        let sampled_idx = sample(&immutable_tree, rng)
-            .ok_or("all weights became zero during test")?;
+        let sampled_idx =
+            sample(&immutable_tree, rng).ok_or("all weights became zero during test")?;
 
         // Record log-likelihood (in natural log)
         let log_p = log_probs[sampled_idx];
         let log_p_nat = if log_p.is_finite() {
             log_p * std::f64::consts::LN_2
         } else {
-            f64::NEG_INFINITY
+            f64::NEG_INFINITY // coverage: acceptable - only reachable if the sampler returns a zero-weight element
         };
         total_log_likelihood += log_p_nat;
     }
@@ -262,7 +275,7 @@ pub fn likelihood_test<R: rand::Rng>(
         if (total_log_likelihood - expected_mean).abs() < 1e-10 {
             0.0
         } else {
-            f64::INFINITY
+            f64::INFINITY // coverage: acceptable - only reachable if the sampler returns a zero-weight element
         }
     };
 
@@ -382,7 +395,7 @@ fn gamma_cf(a: f64, x: f64) -> f64 {
 /// Uses the error function approximation.
 #[must_use]
 pub fn standard_normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
+    f64::midpoint(1.0, erf(x / std::f64::consts::SQRT_2))
 }
 
 /// Error function approximation.
@@ -402,13 +415,15 @@ fn erf(x: f64) -> f64 {
     let x = x.abs();
 
     // A&S formula 7.1.26
-    let t = 1.0 / (1.0 + P * x);
+    let t = 1.0 / P.mul_add(x, 1.0);
     let t2 = t * t;
     let t3 = t2 * t;
     let t4 = t3 * t;
     let t5 = t4 * t;
 
-    let y = 1.0 - (A1 * t + A2 * t2 + A3 * t3 + A4 * t4 + A5 * t5) * (-x * x).exp();
+    let y = A5
+        .mul_add(t5, A4.mul_add(t4, A3.mul_add(t3, A2.mul_add(t2, A1 * t))))
+        .mul_add(-(-x * x).exp(), 1.0);
 
     sign * y
 }
@@ -594,15 +609,24 @@ mod tests {
         assert!(p_neg < 1e-10, "CDF(-10) should be near 0, got {p_neg}");
 
         let p_pos = standard_normal_cdf(10.0);
-        assert!((p_pos - 1.0).abs() < 1e-10, "CDF(10) should be near 1, got {p_pos}");
+        assert!(
+            (p_pos - 1.0).abs() < 1e-10,
+            "CDF(10) should be near 1, got {p_pos}"
+        );
 
         // CDF(1.96) ~= 0.975 (97.5th percentile)
         let p196 = standard_normal_cdf(1.96);
-        assert!((p196 - 0.975).abs() < 0.001, "CDF(1.96) = {p196}, expected ~0.975");
+        assert!(
+            (p196 - 0.975).abs() < 0.001,
+            "CDF(1.96) = {p196}, expected ~0.975"
+        );
 
         // CDF(-1.96) ~= 0.025 (2.5th percentile)
         let p_neg196 = standard_normal_cdf(-1.96);
-        assert!((p_neg196 - 0.025).abs() < 0.001, "CDF(-1.96) = {p_neg196}, expected ~0.025");
+        assert!(
+            (p_neg196 - 0.025).abs() < 0.001,
+            "CDF(-1.96) = {p_neg196}, expected ~0.025"
+        );
     }
 
     #[test]
@@ -655,9 +679,11 @@ mod tests {
 
         // Start with uniform, then change weights
         let weights = vec![1.0, 1.0];
-        let assignments = vec![
-            Assignment { sample_index: 50, weight_index: 0, new_weight: 10.0 },
-        ];
+        let assignments = vec![Assignment {
+            sample_index: 50,
+            weight_index: 0,
+            new_weight: 10.0,
+        }];
         let mut rng = ChaCha8Rng::seed_from_u64(456);
 
         let result = likelihood_test(&weights, 100, &assignments, &mut rng).unwrap();
@@ -672,14 +698,60 @@ mod tests {
 
         // Start with 2 weights, extend to 5
         let weights = vec![1.0, 1.0];
-        let assignments = vec![
-            Assignment { sample_index: 0, weight_index: 4, new_weight: 2.0 },
-        ];
+        let assignments = vec![Assignment {
+            sample_index: 0,
+            weight_index: 4,
+            new_weight: 2.0,
+        }];
         let mut rng = ChaCha8Rng::seed_from_u64(789);
 
         let result = likelihood_test(&weights, 100, &assignments, &mut rng).unwrap();
 
         assert!(result.passes(1e-6), "p-value too low: {}", result.p_value);
+    }
+
+    #[test]
+    fn test_likelihood_test_zero_initial_weight_and_unsorted_assignments() {
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha8Rng;
+
+        // A zero initial weight is stored as a deleted element, and
+        // assignments are applied in sample order whatever order they are given in.
+        let weights = vec![0.0, 1.0, 2.0];
+        let assignments = vec![
+            Assignment {
+                sample_index: 60,
+                weight_index: 1,
+                new_weight: 5.0,
+            },
+            Assignment {
+                sample_index: 20,
+                weight_index: 0,
+                new_weight: 3.0,
+            },
+        ];
+        let mut rng = ChaCha8Rng::seed_from_u64(2024);
+
+        let result = likelihood_test(&weights, 1000, &assignments, &mut rng).unwrap();
+
+        assert!(result.passes(1e-6), "p-value too low: {}", result.p_value);
+    }
+
+    #[test]
+    fn test_likelihood_test_zero_variance() {
+        use approx::assert_relative_eq;
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha8Rng;
+
+        // With a single element every sample has probability 1, so the
+        // log-likelihood has no variance and must match its expectation exactly.
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+
+        let result = likelihood_test(&[3.0], 100, &[], &mut rng).unwrap();
+
+        assert_relative_eq!(result.variance, 0.0);
+        assert_relative_eq!(result.z_score, 0.0);
+        assert_relative_eq!(result.p_value, 1.0, epsilon = 1e-6);
     }
 
     #[test]
@@ -689,9 +761,11 @@ mod tests {
 
         // Start with one weight, set it to zero
         let weights = vec![1.0];
-        let assignments = vec![
-            Assignment { sample_index: 0, weight_index: 0, new_weight: 0.0 },
-        ];
+        let assignments = vec![Assignment {
+            sample_index: 0,
+            weight_index: 0,
+            new_weight: 0.0,
+        }];
         let mut rng = ChaCha8Rng::seed_from_u64(999);
 
         let result = likelihood_test(&weights, 100, &assignments, &mut rng);
