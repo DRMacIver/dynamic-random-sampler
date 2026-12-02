@@ -240,7 +240,7 @@ __contains__(weight: float) -> bool
 
 Check if a weight value exists among elements.
 
-Uses approximate comparison (tolerance 1e-10) due to floating-point representation.
+Weights are stored exactly as given. The comparison allows an absolute tolerance of 1e-10.
 
 **Example:**
 
@@ -363,7 +363,7 @@ remove(weight: float) -> None
 
 Remove the first element with the given weight.
 
-Uses approximate comparison (tolerance 1e-10).
+The comparison allows an absolute tolerance of 1e-10.
 
 **Parameters:**
 
@@ -473,7 +473,7 @@ index(weight: float) -> int
 
 Find the first index of an element with the given weight.
 
-Uses approximate comparison (tolerance 1e-10).
+The comparison allows an absolute tolerance of 1e-10.
 
 **Parameters:**
 
@@ -502,7 +502,7 @@ count(weight: float) -> int
 
 Count the number of elements with the given weight.
 
-Uses approximate comparison (tolerance 1e-10).
+The comparison allows an absolute tolerance of 1e-10.
 
 **Parameters:**
 
@@ -744,7 +744,7 @@ Update the dictionary with key-weight pairs from another dict.
 
 **Raises:**
 
-- `ValueError` - If any weight is invalid
+- `ValueError` - If any weight is invalid. The dictionary is then left unchanged.
 
 ---
 

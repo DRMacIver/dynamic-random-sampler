@@ -371,7 +371,8 @@ class SamplerDict:
             other: Dictionary of key-weight pairs to add/update.
 
         Raises:
-            ValueError: If any weight is invalid.
+            ValueError: If any weight is invalid. The dictionary is then
+                left unchanged.
         """
         ...
 

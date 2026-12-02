@@ -1,10 +1,8 @@
-"""Tests for RNG seeding and reproducibility in SamplerList.
+"""Tests for RNG seeding in SamplerList.
 
-Note: Due to HashMap iteration non-determinism in the Rust implementation,
-exact sequence reproducibility is not guaranteed even with the same seed.
-The seed affects the RNG state, but the order of random number consumption
-can vary between runs. These tests verify that seeding affects behavior
-without requiring exact sequence matching.
+A seeded sampler gives the same sequence of samples every time; that is
+tested in test_hegelator_regressions.py. These tests check that seeding
+affects sampling and leaves the distribution correct.
 """
 
 from typing import Any
