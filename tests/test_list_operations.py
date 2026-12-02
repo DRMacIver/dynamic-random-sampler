@@ -376,6 +376,48 @@ def test_extend_empty_list() -> None:
     assert len(sampler) == 2
 
 
+def test_extend_with_self() -> None:
+    """Test extend with the sampler itself doubles it, like a list."""
+    from dynamic_random_sampler import SamplerList
+
+    sampler: Any = SamplerList([1.0, 2.0])
+    sampler.extend(sampler)
+    assert list(sampler) == [1.0, 2.0, 1.0, 2.0]
+
+
+def test_extend_with_iterator_over_self() -> None:
+    """Test extend with an iterator over the sampler itself."""
+    from dynamic_random_sampler import SamplerList
+
+    sampler: Any = SamplerList([1.0, 2.0])
+    sampler.extend(iter(sampler))
+    assert list(sampler) == [1.0, 2.0, 1.0, 2.0]
+
+    sampler = SamplerList([1.0, 2.0])
+    sampler.extend(w * 2 for w in sampler)
+    assert list(sampler) == [1.0, 2.0, 2.0, 4.0]
+
+
+def test_setitem_slice_with_self() -> None:
+    """Test slice assignment from the sampler itself behaves like a list."""
+    from dynamic_random_sampler import SamplerList
+
+    sampler: Any = SamplerList([1.0, 2.0])
+    sampler[:] = sampler
+    assert list(sampler) == [1.0, 2.0]
+
+    sampler[1:] = sampler
+    assert list(sampler) == [1.0, 1.0, 2.0]
+
+    sampler = SamplerList([1.0, 2.0, 4.0, 8.0])
+    sampler[::2] = sampler[1::2]
+    assert list(sampler) == [2.0, 2.0, 8.0, 8.0]
+
+    sampler = SamplerList([1.0, 2.0])
+    sampler[::-1] = sampler
+    assert list(sampler) == [2.0, 1.0]
+
+
 # =============================================================================
 # Pop/Clear Tests
 # =============================================================================

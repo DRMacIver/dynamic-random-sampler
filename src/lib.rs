@@ -104,6 +104,92 @@ mod python_bindings {
             }
             Ok(idx)
         }
+
+        /// Assign `new_weights` to the given slice, resizing if needed.
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+        fn set_slice(&mut self, slice: &Bound<'_, PySlice>, new_weights: Vec<f64>) -> PyResult<()> {
+            for &w in &new_weights {
+                Self::validate_nonnegative_weight(w)?;
+            }
+
+            let indices = slice.indices(self.len as isize)?;
+            let py_indices = slice_indices(slice, self.len)?;
+
+            // For extended slices (step != 1), require exact length match (like Python)
+            if indices.step != 1 {
+                if new_weights.len() != py_indices.len() {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "attempt to assign sequence of size {} to extended slice of size {}",
+                        new_weights.len(),
+                        py_indices.len()
+                    )));
+                }
+                // Same size, just update in place
+                for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
+                    let log_weight = if weight == 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        weight.log2()
+                    };
+                    self.tree.update(idx, log_weight);
+                }
+                return Ok(());
+            }
+
+            // For step=1 slices, support resizing (like Python)
+            if new_weights.len() == py_indices.len() {
+                // Same size, just update in place (faster)
+                for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
+                    let log_weight = if weight == 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        weight.log2()
+                    };
+                    self.tree.update(idx, log_weight);
+                }
+            } else {
+                // Different size, need to rebuild
+                let start = indices.start.max(0) as usize;
+                let stop = indices.stop.max(0) as usize;
+                let start = start.min(self.len);
+                let stop = stop.min(self.len);
+
+                // Get current weights
+                let mut current: Vec<f64> =
+                    (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+
+                // Replace the slice with new weights
+                let _removed: Vec<f64> = current.splice(start..stop, new_weights).collect();
+
+                // Rebuild from new weights
+                self.rebuild_from_weights(current);
+            }
+            Ok(())
+        }
+
+        /// Assign `weight` to the element at the given (possibly negative) index.
+        fn set_index(&mut self, index: isize, weight: f64) -> PyResult<()> {
+            Self::validate_nonnegative_weight(weight)?;
+            let idx = self.map_index(index)?;
+            let log_weight = if weight == 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                weight.log2()
+            };
+            self.tree.update(idx, log_weight);
+            Ok(())
+        }
+
+        /// Append already-collected weights, validating them all first.
+        fn extend_weights(&mut self, weights: Vec<f64>) -> PyResult<()> {
+            for &w in &weights {
+                Self::validate_positive_weight(w)?;
+            }
+            for w in weights {
+                self.append(w)?;
+            }
+            Ok(())
+        }
     }
 
     /// Get Python indices from a slice, given the current length.
@@ -124,6 +210,11 @@ mod python_bindings {
             }
         }
         Ok(result)
+    }
+
+    /// Collect the floats from an arbitrary Python iterable.
+    fn collect_weights(iterable: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        iterable.try_iter()?.map(|item| item?.extract()).collect()
     }
 
     #[pymethods]
@@ -204,89 +295,24 @@ mod python_bindings {
         #[allow(deprecated)]
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
         fn __setitem__(
-            &mut self,
+            slf: &Bound<'_, Self>,
             key: &Bound<'_, PyAny>,
             value: &Bound<'_, PyAny>,
         ) -> PyResult<()> {
+            // Read the value before borrowing `slf` mutably: the value may be
+            // (or iterate over) this very sampler, e.g. `s[:] = s`.
             if let Ok(slice) = key.downcast::<PySlice>() {
-                // Handle slice
-                let new_weights: Vec<f64> = value.extract()?;
-                for &w in &new_weights {
-                    Self::validate_nonnegative_weight(w)?;
-                }
-
-                let indices = slice.indices(self.len as isize)?;
-                let py_indices = slice_indices(slice, self.len)?;
-
-                // For extended slices (step != 1), require exact length match (like Python)
-                if indices.step != 1 {
-                    if new_weights.len() != py_indices.len() {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                            "attempt to assign sequence of size {} to extended slice of size {}",
-                            new_weights.len(),
-                            py_indices.len()
-                        )));
-                    }
-                    // Same size, just update in place
-                    for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
-                        let log_weight = if weight == 0.0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            weight.log2()
-                        };
-                        self.tree.update(idx, log_weight);
-                    }
-                    return Ok(());
-                }
-
-                // For step=1 slices, support resizing (like Python)
-                if new_weights.len() == py_indices.len() {
-                    // Same size, just update in place (faster)
-                    for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
-                        let log_weight = if weight == 0.0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            weight.log2()
-                        };
-                        self.tree.update(idx, log_weight);
-                    }
-                } else {
-                    // Different size, need to rebuild
-                    let start = indices.start.max(0) as usize;
-                    let stop = indices.stop.max(0) as usize;
-                    let start = start.min(self.len);
-                    let stop = stop.min(self.len);
-
-                    // Get current weights
-                    let mut current: Vec<f64> =
-                        (0..self.len).map(|i| self.get_weight_internal(i)).collect();
-
-                    // Replace the slice with new weights
-                    let _removed: Vec<f64> = current.splice(start..stop, new_weights).collect();
-
-                    // Rebuild from new weights
-                    self.rebuild_from_weights(current);
-                }
-                Ok(())
+                let new_weights = collect_weights(value)?;
+                slf.borrow_mut().set_slice(slice, new_weights)
             } else if let Ok(index) = key.extract::<isize>() {
-                // Handle integer index
                 let weight: f64 = value.extract()?;
-                Self::validate_nonnegative_weight(weight)?;
-                let idx = self.map_index(index)?;
-                let log_weight = if weight == 0.0 {
-                    f64::NEG_INFINITY
-                } else {
-                    weight.log2()
-                };
-                self.tree.update(idx, log_weight);
-                Ok(())
+                slf.borrow_mut().set_index(index, weight)
             } else {
                 Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
                     "indices must be integers or slices",
                 ))
             }
         }
-
         /// Check if a weight value exists among elements.
         fn __contains__(&self, weight: f64) -> bool {
             (0..self.len).any(|i| (self.get_weight_internal(i) - weight).abs() < 1e-10)
@@ -325,20 +351,16 @@ mod python_bindings {
             Ok(())
         }
 
-        /// Extend the sampler with multiple weights.
+        /// Extend the sampler with the weights from any iterable.
         ///
         /// # Errors
         ///
         /// Returns error if any weight is non-positive, infinite, or NaN.
-        #[allow(clippy::needless_pass_by_value)]
-        pub fn extend(&mut self, weights: Vec<f64>) -> PyResult<()> {
-            for &w in &weights {
-                Self::validate_positive_weight(w)?;
-            }
-            for w in weights {
-                self.append(w)?;
-            }
-            Ok(())
+        pub fn extend(slf: &Bound<'_, Self>, weights: &Bound<'_, PyAny>) -> PyResult<()> {
+            // Read the weights before borrowing `slf` mutably: the iterable
+            // may be (or iterate over) this very sampler, e.g. `s.extend(s)`.
+            let weights = collect_weights(weights)?;
+            slf.borrow_mut().extend_weights(weights)
         }
 
         /// Remove and return the last weight.
