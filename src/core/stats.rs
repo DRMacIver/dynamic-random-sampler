@@ -60,16 +60,18 @@ pub fn chi_squared_from_counts(
     let n = weights.len();
     assert!(n > 0, "cannot test empty distribution");
 
-    // Normalize weights to get expected probabilities
-    let total_weight: f64 = weights.iter().sum();
-    assert!(total_weight > 0.0, "total weight must be positive");
+    // Normalize weights to get expected probabilities. Scale by the largest
+    // weight first so that the total cannot overflow.
+    let max_weight = weights.iter().copied().fold(0.0, f64::max);
+    assert!(max_weight > 0.0, "total weight must be positive");
+    let total_weight: f64 = weights.iter().map(|&w| w / max_weight).sum();
 
     // Calculate chi-squared statistic
     let num_samples_f64 = num_samples as f64;
     let mut chi_squared = 0.0;
 
     for (i, &obs) in observed.iter().enumerate() {
-        let expected = (weights[i] / total_weight) * num_samples_f64;
+        let expected = (weights[i] / max_weight / total_weight) * num_samples_f64;
         if expected > 0.0 {
             let diff = obs as f64 - expected;
             chi_squared += (diff * diff) / expected;
@@ -166,7 +168,7 @@ pub fn likelihood_test<R: rand::Rng>(
     assignments: &[Assignment],
     rng: &mut R,
 ) -> Result<LikelihoodTestResult, &'static str> {
-    use crate::core::{sample, MutableTree};
+    use crate::core::MutableTree;
 
     assert!(num_samples >= 100, "num_samples must be at least 100");
     assert!(
@@ -251,9 +253,9 @@ pub fn likelihood_test<R: rand::Rng>(
         expected_variance += sample_variance.max(0.0); // Ensure non-negative due to numerical issues
 
         // Take a sample
-        let immutable_tree = tree.as_tree();
-        let sampled_idx =
-            sample(&immutable_tree, rng).ok_or("all weights became zero during test")?;
+        let sampled_idx = tree
+            .sample(rng)
+            .ok_or("all weights became zero during test")?;
 
         // Record log-likelihood (in natural log)
         let log_p = log_probs[sampled_idx];
@@ -279,8 +281,9 @@ pub fn likelihood_test<R: rand::Rng>(
         }
     };
 
-    // Two-tailed p-value
-    let p_value = 2.0 * standard_normal_cdf(-z_score.abs());
+    // Two-tailed p-value. The normal CDF is an approximation that can come out
+    // a hair above one half at zero, so keep the result a probability.
+    let p_value = (2.0 * standard_normal_cdf(-z_score.abs())).clamp(0.0, 1.0);
 
     Ok(LikelihoodTestResult {
         observed_log_likelihood: total_log_likelihood,
@@ -297,15 +300,16 @@ pub fn likelihood_test<R: rand::Rng>(
 /// Returns P(X > x) where X follows a chi-squared distribution with k degrees of freedom.
 #[must_use]
 pub fn chi_squared_sf(x: f64, k: usize) -> f64 {
-    if x <= 0.0 {
+    // Halve first: the smallest positive number halves to zero.
+    let z = x / 2.0;
+    if z <= 0.0 {
         return 1.0;
     }
-    if k == 0 {
+    if k == 0 || z == f64::INFINITY {
         return 0.0;
     }
 
     let a = k as f64 / 2.0;
-    let z = x / 2.0;
 
     1.0 - regularized_gamma_p(a, z)
 }

@@ -15,10 +15,26 @@
 //!
 //! Children are stored in a `Vec` for O(1) random access (critical for rejection
 //! sampling performance) with a `HashMap` index for O(1) lookup by child ID.
+//!
+//! The total weight is maintained incrementally, as the sum of the children's
+//! weights relative to the top of the range's interval, so that reading it and
+//! changing one child both take constant time however many children there are.
 
 use std::collections::HashMap;
 
 use crate::core::log_sum_exp;
+
+/// Largest distance (in `$\log_2$`) between a child's weight and the top of
+/// its range's interval for which the weight is kept in the running sum.
+///
+/// Children belong within a small factor of the interval, so this only
+/// excludes weights that would overflow or vanish in the sum; a range holding
+/// any such child computes its total from scratch instead.
+const MAX_SUMMABLE_OFFSET: f64 = 500.0;
+
+/// Number of changes, beyond the number of children, after which the running
+/// sum is recomputed exactly to stop rounding errors accumulating.
+const RESUM_SLACK: usize = 16;
 
 /// A child entry in a range, identified by its index and log-weight.
 #[derive(Debug, Clone, Copy)]
@@ -44,8 +60,12 @@ pub struct Range {
     children_vec: Vec<Child>,
     /// Index mapping: `child_index` -> position in `children_vec`
     children_idx: HashMap<usize, usize>,
-    /// Cached total log-weight (invalidated on modifications)
-    cached_total_log_weight: Option<f64>,
+    /// Sum over the summable children of `2^(log_weight - range_number)`
+    relative_total: f64,
+    /// Number of children too far from the interval to be in `relative_total`
+    unsummable_children: usize,
+    /// Number of changes made to `relative_total` since it was last exact
+    changes_since_resum: usize,
 }
 
 impl Range {
@@ -59,7 +79,48 @@ impl Range {
             range_number,
             children_vec: Vec::new(),
             children_idx: HashMap::new(),
-            cached_total_log_weight: None,
+            relative_total: 0.0,
+            unsummable_children: 0,
+            changes_since_resum: 0,
+        }
+    }
+
+    /// A child's weight relative to the top of this range's interval, or
+    /// `None` if it is too far from the interval to be summed accurately.
+    fn relative_weight(&self, log_weight: f64) -> Option<f64> {
+        let offset = log_weight - f64::from(self.range_number);
+        (offset.abs() <= MAX_SUMMABLE_OFFSET).then(|| offset.exp2())
+    }
+
+    /// Account for a child with the given weight joining the range.
+    fn include_weight(&mut self, log_weight: f64) {
+        match self.relative_weight(log_weight) {
+            Some(relative) => self.relative_total += relative,
+            None => self.unsummable_children += 1,
+        }
+    }
+
+    /// Account for a child with the given weight leaving the range.
+    fn exclude_weight(&mut self, log_weight: f64) {
+        match self.relative_weight(log_weight) {
+            Some(relative) => self.relative_total -= relative,
+            None => self.unsummable_children -= 1,
+        }
+    }
+
+    /// Note that the running total changed, recomputing it exactly once
+    /// enough changes have accumulated. The recomputation visits every child
+    /// but happens at most once per `degree` changes, so it costs amortized
+    /// constant time per change.
+    fn total_changed(&mut self) {
+        self.changes_since_resum += 1;
+        if self.changes_since_resum > self.children_vec.len() + RESUM_SLACK {
+            self.relative_total = self
+                .children_vec
+                .iter()
+                .filter_map(|c| self.relative_weight(c.log_weight))
+                .sum();
+            self.changes_since_resum = 0;
         }
     }
 
@@ -105,7 +166,8 @@ impl Range {
         let pos = self.children_vec.len();
         self.children_vec.push(Child { index, log_weight });
         self.children_idx.insert(index, pos);
-        self.cached_total_log_weight = None;
+        self.include_weight(log_weight);
+        self.total_changed();
     }
 
     /// Remove a child from this range.
@@ -127,7 +189,8 @@ impl Range {
             self.children_idx.insert(moved_child_index, pos);
         }
 
-        self.cached_total_log_weight = None;
+        self.exclude_weight(removed.log_weight);
+        self.total_changed();
         Some(removed.log_weight)
     }
 
@@ -143,7 +206,9 @@ impl Range {
         let &pos = self.children_idx.get(&index)?;
         let old = self.children_vec[pos].log_weight;
         self.children_vec[pos].log_weight = new_log_weight;
-        self.cached_total_log_weight = None;
+        self.exclude_weight(old);
+        self.include_weight(new_log_weight);
+        self.total_changed();
         Some(old)
     }
 
@@ -166,29 +231,28 @@ impl Range {
         self.children_idx.contains_key(&index)
     }
 
-    /// Get the total log-weight of all children (mutable version with caching).
+    /// Get the total log-weight of all children.
     ///
-    /// Uses log-sum-exp for numerical stability.
-    /// Returns `NEG_INFINITY` if the range is empty.
-    /// Caches the result for future calls.
+    /// Returns `NEG_INFINITY` if the range is empty. Equivalent to
+    /// [`compute_total_log_weight`](Self::compute_total_log_weight).
     #[must_use]
     pub fn total_log_weight(&mut self) -> f64 {
-        if let Some(cached) = self.cached_total_log_weight {
-            return cached;
-        }
-
-        let total = log_sum_exp(self.children_vec.iter().map(|c| c.log_weight));
-        self.cached_total_log_weight = Some(total);
-        total
+        self.compute_total_log_weight()
     }
 
-    /// Get the total log-weight of all children (immutable version without caching).
+    /// Get the total log-weight of all children.
     ///
-    /// Uses log-sum-exp for numerical stability.
-    /// Returns `NEG_INFINITY` if the range is empty.
+    /// Returns `NEG_INFINITY` if the range is empty. Takes constant time
+    /// unless a child's weight is far outside the range's interval.
     #[must_use]
     pub fn compute_total_log_weight(&self) -> f64 {
-        log_sum_exp(self.children_vec.iter().map(|c| c.log_weight))
+        if self.children_vec.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        if self.unsummable_children > 0 || self.relative_total <= 0.0 {
+            return log_sum_exp(self.children_vec.iter().map(|c| c.log_weight));
+        }
+        self.relative_total.log2() + f64::from(self.range_number)
     }
 
     /// Iterate over all children.
