@@ -15,8 +15,9 @@ jobs:
       # Pinned so that new lints in a stable release don't break CI unprompted.
       # Bump deliberately, fixing whatever the newer clippy and rustfmt report.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       - name: Run clippy
