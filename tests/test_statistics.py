@@ -48,9 +48,11 @@ def test_chi_squared_passes_for_correct_distribution() -> None:
         [0.1, 0.9],  # Skewed
     ]
 
-    for weights in test_cases:
+    # Seeded so that the test is deterministic: at the 0.01 level, four
+    # unseeded runs would fail by chance about 4% of the time.
+    for seed, weights in enumerate(test_cases):
         sampler: Any = SamplerList(weights)
-        result = sampler._test_distribution(10000)
+        result = sampler._test_distribution(10000, seed=seed)
 
         # Test should pass at 0.01 level (99% confidence)
         assert result.passes(0.01), (
@@ -97,14 +99,15 @@ def test_chi_squared_custom_num_samples() -> None:
 def test_chi_squared_high_confidence() -> None:
     """High-cost test with large sample size for strong confidence.
 
-    This test uses 100000 samples and should be very unlikely to fail
-    if the distribution is correct (< 0.1% chance of false negative).
+    This test uses 100000 samples, so even small deviations from the
+    correct distribution would be detected.
     """
     from dynamic_random_sampler import SamplerList
 
     weights = [1.0, 2.0, 4.0, 8.0, 16.0]
     sampler: Any = SamplerList(weights)
-    result = sampler._test_distribution(100000)
+    # Seeded so that the test is deterministic rather than failing 0.1% of the time
+    result = sampler._test_distribution(100000, seed=0)
 
     # With 100k samples, even small deviations would be detected
     # Test at 0.001 level (99.9% confidence)

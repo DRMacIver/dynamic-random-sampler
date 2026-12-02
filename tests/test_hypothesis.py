@@ -334,13 +334,16 @@ class SamplerListStateMachine(RuleBasedStateMachine):
             f"unexpected={result.unexpected_samples}"
         )
 
-        # The test should pass at a reasonable significance level
-        # With max_examples=100 and alpha=0.001, we expect ~0.1 false failures per run
+        # Hypothesis runs this check once per example (max_examples=100) and
+        # searches over seeds, so the significance level has to be small enough
+        # that false failures are negligible across the whole run. At
+        # alpha=1e-6 that is about 1 in 10,000 runs, and 10,000 samples still
+        # gives ample power to detect a genuinely wrong distribution.
         # The chi-squared test properly handles small weights:
         # - Indices with expected >= 5 are included in chi-squared
         # - Indices with expected 0.001-5 are excluded (low but possible)
         # - Indices with expected < 0.001 are excluded AND must have 0 samples
-        assert result.passes(0.001), (
+        assert result.passes(1e-6), (
             f"Statistical conformance failed: chi2={result.chi_squared:.2f}, "
             f"p_value={result.p_value:.6f}, seed={self.chi_squared_seed}, "
             f"excluded={result.excluded_count}, "

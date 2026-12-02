@@ -256,7 +256,7 @@ mod tests {
     fn test_log_sum_exp_all_deleted() {
         // All deleted should return NEG_INFINITY
         let result = log_sum_exp([DELETED_LOG_WEIGHT, DELETED_LOG_WEIGHT].into_iter());
-        assert!(result == f64::NEG_INFINITY);
+        assert!(is_deleted_weight(result));
     }
 
     #[test]

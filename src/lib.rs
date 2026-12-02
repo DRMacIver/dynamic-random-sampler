@@ -434,10 +434,19 @@ mod python_bindings {
         // =====================================================================
 
         /// Helper to rebuild the tree from current weights.
+        // Methods in a `#[pymethods]` block take Python arguments, which PyO3
+        // extracts into owned values, so this cannot be a slice.
+        #[allow(clippy::needless_pass_by_value)]
         fn rebuild_from_weights(&mut self, weights: Vec<f64>) {
             let log_weights: Vec<f64> = weights
                 .iter()
-                .map(|&w| if w == 0.0 { f64::NEG_INFINITY } else { w.log2() })
+                .map(|&w| {
+                    if w == 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        w.log2()
+                    }
+                })
                 .collect();
             self.tree = MutableTree::new(log_weights);
             self.len = weights.len();
@@ -452,7 +461,8 @@ mod python_bindings {
         /// Returns error if index is out of bounds.
         fn __delitem__(&mut self, index: isize) -> PyResult<()> {
             let idx = self.map_index(index)?;
-            let mut weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights: Vec<f64> =
+                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
             weights.remove(idx);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -471,11 +481,7 @@ mod python_bindings {
             // Allow inserting at len (append equivalent)
             let idx = if index < 0 {
                 let positive = (-index) as usize;
-                if positive > self.len {
-                    0 // Clamp to beginning like Python
-                } else {
-                    self.len - positive
-                }
+                self.len.saturating_sub(positive)
             } else {
                 let idx = index as usize;
                 if idx > self.len {
@@ -484,7 +490,8 @@ mod python_bindings {
                     idx
                 }
             };
-            let mut weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights: Vec<f64> =
+                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
             weights.insert(idx, weight);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -497,7 +504,8 @@ mod python_bindings {
         /// Returns error if no element with this weight exists.
         pub fn remove(&mut self, weight: f64) -> PyResult<()> {
             let idx = self.index(weight)?;
-            let mut weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights: Vec<f64> =
+                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
             weights.remove(idx);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -505,7 +513,8 @@ mod python_bindings {
 
         /// Reverse the order of elements in place.
         pub fn reverse(&mut self) {
-            let mut weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights: Vec<f64> =
+                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
             weights.reverse();
             self.rebuild_from_weights(weights);
         }
@@ -522,7 +531,8 @@ mod python_bindings {
         /// * `reverse` - If True, sort in descending order (default: False)
         #[pyo3(signature = (*, reverse=false))]
         pub fn sort(&mut self, reverse: bool) {
-            let mut weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights: Vec<f64> =
+                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
             weights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             if reverse {
                 weights.reverse();
@@ -772,12 +782,19 @@ mod python_bindings {
     ///
     /// * `initial_weights` - Initial list of positive weights
     /// * `num_samples` - Number of samples to take (must be >= 100)
-    /// * `assignments` - List of (sample_index, weight_index, new_weight) tuples
+    /// * `assignments` - List of (`sample_index`, `weight_index`, `new_weight`) tuples
     /// * `seed` - Optional seed for reproducibility
     ///
     /// # Returns
     ///
     /// A `_LikelihoodTestResult` with the test statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `ValueError` if the inputs are invalid or the assignments
+    /// cause all weights to become zero during the test.
+    // PyO3 extracts Python lists into owned `Vec`s, so these cannot be slices.
+    #[allow(clippy::needless_pass_by_value)]
     #[pyfunction]
     #[pyo3(name = "_likelihood_test")]
     #[pyo3(signature = (initial_weights, num_samples, assignments, seed=None))]
@@ -809,9 +826,9 @@ mod python_bindings {
         // Validate assignments
         for &(sample_idx, _, weight) in &assignments {
             if sample_idx >= num_samples {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                    format!("assignment sample_index {} is >= num_samples {}", sample_idx, num_samples),
-                ));
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "assignment sample_index {sample_idx} is >= num_samples {num_samples}"
+                )));
             }
             if !weight.is_finite() {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(

@@ -156,7 +156,7 @@ impl IterationCounter {
         );
 
         // Check timeout periodically (every 1000 iterations)
-        if count % 1000 == 0 {
+        if count.is_multiple_of(1000) {
             self.guard.check_with_context(&format!("iteration {count}"));
         }
     }

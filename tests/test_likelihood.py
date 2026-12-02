@@ -57,12 +57,10 @@ def test_likelihood_statistical_test(
 
     for _ in range(num_assignments):
         sample_index = data.draw(
-            st.integers(min_value=0, max_value=num_samples - 1),
-            label="sample_index"
+            st.integers(min_value=0, max_value=num_samples - 1), label="sample_index"
         )
         weight_index = data.draw(
-            st.integers(min_value=0, max_value=max_weight_index),
-            label="weight_index"
+            st.integers(min_value=0, max_value=max_weight_index), label="weight_index"
         )
         # Weight can be zero (to exclude) or positive
         new_weight = data.draw(
@@ -112,7 +110,7 @@ def test_likelihood_statistical_test(
     weights=st.lists(
         st.floats(min_value=1.0, max_value=10.0, allow_nan=False, allow_infinity=False),
         min_size=2,
-        max_size=10
+        max_size=10,
     ),
     seed=st.integers(min_value=0, max_value=2**32 - 1),
 )
@@ -147,8 +145,8 @@ def test_likelihood_with_weight_growth(seed: int) -> None:
 
     # Add assignments that extend the weight array
     assignments: list[tuple[int, int, float]] = [
-        (0, 5, 2.0),   # Before sample 0, set weight[5] = 2.0 (extends array)
-        (50, 10, 3.0), # Before sample 50, set weight[10] = 3.0
+        (0, 5, 2.0),  # Before sample 0, set weight[5] = 2.0 (extends array)
+        (50, 10, 3.0),  # Before sample 50, set weight[10] = 3.0
         (75, 2, 0.5),  # Before sample 75, modify weight[2]
     ]
 
