@@ -219,6 +219,11 @@ impl Tree {
         self.levels.len()
     }
 
+    /// All levels, level 1 first.
+    pub(crate) fn level_slice(&self) -> &[Level] {
+        &self.levels
+    }
+
     /// Iterate over all levels.
     pub fn levels(&self) -> impl Iterator<Item = &Level> {
         self.levels.iter()

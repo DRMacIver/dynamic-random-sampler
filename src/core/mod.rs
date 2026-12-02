@@ -121,7 +121,8 @@ pub fn weight_in_range(range_number: i32, log_weight: f64) -> bool {
 /// * `log_weights` - Iterator over $\log_2$ weights
 ///
 /// # Returns
-/// The $\log_2$ of the sum of weights, or `NEG_INFINITY` if empty
+/// The $\log_2$ of the sum of weights: `NEG_INFINITY` if empty or if every
+/// weight is zero, and `INFINITY` if any weight is infinite
 pub fn log_sum_exp<I: Iterator<Item = f64>>(log_weights: I) -> f64 {
     let log_weights: Vec<f64> = log_weights.collect();
     log_sum_exp_slice(&log_weights)
@@ -142,8 +143,9 @@ pub fn log_sum_exp_slice(log_weights: &[f64]) -> f64 {
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
 
+    // All weights zero, or some weight infinite: the sum is the maximum.
     if max_log.is_infinite() {
-        return f64::NEG_INFINITY;
+        return max_log;
     }
 
     // Compute sum in second pass

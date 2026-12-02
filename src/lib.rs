@@ -13,12 +13,54 @@ pub mod core;
 
 #[cfg(feature = "python")]
 mod python_bindings {
+    use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError};
     use pyo3::prelude::*;
-    use pyo3::types::PySlice;
+    use pyo3::types::{PyDict, PyFloat, PySlice, PyString};
     use rand::prelude::*;
     use rand_chacha::ChaCha8Rng;
 
-    use crate::core::{sample, MutableTree, DELETED_LOG_WEIGHT};
+    use crate::core::{MutableTree, DELETED_LOG_WEIGHT};
+
+    /// The largest log-weight below 1024, the top of the highest range a
+    /// finite `f64` weight can fall in.
+    const MAX_LOG_WEIGHT: f64 = f64::from_bits(1024.0_f64.to_bits() - 1);
+
+    /// Convert a validated weight to the log-weight the tree stores.
+    ///
+    /// Zero becomes the deleted sentinel. The logarithm of the very largest
+    /// floats rounds up to 1024, which would read back as infinity and put
+    /// the weight in a range above every finite weight, so it is held just
+    /// below.
+    fn to_log_weight(weight: f64) -> f64 {
+        if weight == 0.0 {
+            DELETED_LOG_WEIGHT
+        } else {
+            weight.log2().min(MAX_LOG_WEIGHT)
+        }
+    }
+
+    /// Whether a stored weight matches one being searched for.
+    fn weights_match(stored: f64, wanted: f64) -> bool {
+        // Exact equality first: the difference of two huge weights can be
+        // far above the tolerance, and that of two infinities is NaN.
+        #[allow(clippy::float_cmp)]
+        let equal = stored == wanted;
+        equal || (stored - wanted).abs() < 1e-10
+    }
+
+    /// Extract a list index from a Python object.
+    ///
+    /// An integer too large for a machine word is out of bounds for any
+    /// list, so it is an `IndexError` as it is for `list`.
+    fn extract_index(key: &Bound<'_, PyAny>) -> PyResult<isize> {
+        key.extract::<isize>().map_err(|err| {
+            if err.is_instance_of::<PyOverflowError>(key.py()) {
+                PyIndexError::new_err("index out of bounds")
+            } else {
+                PyTypeError::new_err("indices must be integers or slices")
+            }
+        })
+    }
 
     /// A dynamic weighted random sampler that behaves like a Python list.
     ///
@@ -30,26 +72,22 @@ mod python_bindings {
     /// excludes an element from sampling but keeps its index valid.
     #[pyclass]
     pub struct SamplerList {
-        /// The mutable tree data structure
+        /// The mutable tree data structure. It may hold more elements than
+        /// `weights`: popped elements stay behind as deleted slots, which
+        /// later appends reuse.
         tree: MutableTree,
-        /// Current logical length (number of elements added minus popped)
-        len: usize,
+        /// The weights exactly as given. The tree stores their logarithms,
+        /// which do not convert back exactly.
+        weights: Vec<f64>,
         /// Internal random number generator (`ChaCha8` for reproducibility)
         rng: ChaCha8Rng,
     }
 
     impl SamplerList {
-        /// Get the weight at an internal tree index.
-        fn get_weight_internal(&self, internal_idx: usize) -> f64 {
-            self.tree
-                .element_log_weight(internal_idx)
-                .map_or(0.0, |lw| {
-                    if lw == f64::NEG_INFINITY {
-                        0.0
-                    } else {
-                        lw.exp2()
-                    }
-                })
+        /// Set the weight of an existing element.
+        fn set_weight(&mut self, idx: usize, weight: f64) {
+            self.weights[idx] = weight;
+            self.tree.update(idx, to_log_weight(weight));
         }
 
         /// Validate a weight value for construction/append (must be positive).
@@ -85,7 +123,7 @@ mod python_bindings {
         /// Map a Python index (possibly negative) to a valid internal index.
         #[allow(clippy::cast_sign_loss)]
         fn map_index(&self, index: isize) -> PyResult<usize> {
-            let len = self.len;
+            let len = self.weights.len();
             let idx = if index < 0 {
                 let positive = (-index) as usize;
                 if positive > len {
@@ -112,8 +150,9 @@ mod python_bindings {
                 Self::validate_nonnegative_weight(w)?;
             }
 
-            let indices = slice.indices(self.len as isize)?;
-            let py_indices = slice_indices(slice, self.len)?;
+            let len = self.weights.len();
+            let indices = slice.indices(len as isize)?;
+            let py_indices = slice_indices(slice, len)?;
 
             // For extended slices (step != 1), require exact length match (like Python)
             if indices.step != 1 {
@@ -126,12 +165,7 @@ mod python_bindings {
                 }
                 // Same size, just update in place
                 for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
-                    let log_weight = if weight == 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        weight.log2()
-                    };
-                    self.tree.update(idx, log_weight);
+                    self.set_weight(idx, weight);
                 }
                 return Ok(());
             }
@@ -140,26 +174,17 @@ mod python_bindings {
             if new_weights.len() == py_indices.len() {
                 // Same size, just update in place (faster)
                 for (&idx, &weight) in py_indices.iter().zip(new_weights.iter()) {
-                    let log_weight = if weight == 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        weight.log2()
-                    };
-                    self.tree.update(idx, log_weight);
+                    self.set_weight(idx, weight);
                 }
             } else {
-                // Different size, need to rebuild
-                let start = indices.start.max(0) as usize;
-                let stop = indices.stop.max(0) as usize;
-                let start = start.min(self.len);
-                let stop = stop.min(self.len);
-
-                // Get current weights
-                let mut current: Vec<f64> =
-                    (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+                // Different size, need to rebuild. A slice whose stop is
+                // before its start is empty, at its start (like Python).
+                let start = (indices.start.max(0) as usize).min(len);
+                let stop = (indices.stop.max(0) as usize).clamp(start, len);
 
                 // Replace the slice with new weights
-                let _removed: Vec<f64> = current.splice(start..stop, new_weights).collect();
+                let mut current = self.weights.clone();
+                current.splice(start..stop, new_weights);
 
                 // Rebuild from new weights
                 self.rebuild_from_weights(current);
@@ -171,12 +196,7 @@ mod python_bindings {
         fn set_index(&mut self, index: isize, weight: f64) -> PyResult<()> {
             Self::validate_nonnegative_weight(weight)?;
             let idx = self.map_index(index)?;
-            let log_weight = if weight == 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                weight.log2()
-            };
-            self.tree.update(idx, log_weight);
+            self.set_weight(idx, weight);
             Ok(())
         }
 
@@ -198,15 +218,13 @@ mod python_bindings {
         let indices = slice.indices(len as isize)?;
         let mut result = Vec::new();
         let mut i = indices.start;
-        if indices.step > 0 {
-            while i < indices.stop {
-                result.push(i as usize);
-                i += indices.step;
-            }
-        } else {
-            while i > indices.stop {
-                result.push(i as usize);
-                i += indices.step;
+        // A step near the largest integer overflows when added to the index;
+        // the slice ends there, as the next index would be out of range.
+        while (indices.step > 0 && i < indices.stop) || (indices.step < 0 && i > indices.stop) {
+            result.push(i as usize);
+            match i.checked_add(indices.step) {
+                Some(next) => i = next,
+                None => break,
             }
         }
         Ok(result)
@@ -239,17 +257,15 @@ mod python_bindings {
             for &w in &weights {
                 Self::validate_positive_weight(w)?;
             }
-            let len = weights.len();
-            let log_weights: Vec<f64> = weights.iter().map(|w| w.log2()).collect();
-            let tree = MutableTree::new(log_weights);
+            let tree = MutableTree::new(weights.iter().copied().map(to_log_weight).collect());
             let rng = seed.map_or_else(ChaCha8Rng::from_entropy, ChaCha8Rng::seed_from_u64);
-            Ok(Self { tree, len, rng })
+            Ok(Self { tree, weights, rng })
         }
 
         /// Return the number of elements.
         #[allow(clippy::missing_const_for_fn)] // pymethod cannot be const
         fn __len__(&self) -> usize {
-            self.len
+            self.weights.len()
         }
 
         /// Get the weight at the given index or slice.
@@ -263,21 +279,13 @@ mod python_bindings {
         fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
             if let Ok(slice) = key.downcast::<PySlice>() {
                 // Handle slice
-                let py_indices = slice_indices(slice, self.len)?;
-                let weights: Vec<f64> = py_indices
-                    .iter()
-                    .map(|&i| self.get_weight_internal(i))
-                    .collect();
+                let py_indices = slice_indices(slice, self.weights.len())?;
+                let weights: Vec<f64> = py_indices.iter().map(|&i| self.weights[i]).collect();
                 Ok(weights.into_pyobject(py)?.into_any().unbind())
-            } else if let Ok(index) = key.extract::<isize>() {
-                // Handle integer index
-                let idx = self.map_index(index)?;
-                let weight = self.get_weight_internal(idx);
-                Ok(weight.into_pyobject(py)?.into_any().unbind())
             } else {
-                Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "indices must be integers or slices",
-                ))
+                // Handle integer index
+                let idx = self.map_index(extract_index(key)?)?;
+                Ok(self.weights[idx].into_pyobject(py)?.into_any().unbind())
             }
         }
 
@@ -304,24 +312,23 @@ mod python_bindings {
             if let Ok(slice) = key.downcast::<PySlice>() {
                 let new_weights = collect_weights(value)?;
                 slf.borrow_mut().set_slice(slice, new_weights)
-            } else if let Ok(index) = key.extract::<isize>() {
+            } else {
+                let index = extract_index(key)?;
                 let weight: f64 = value.extract()?;
                 slf.borrow_mut().set_index(index, weight)
-            } else {
-                Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "indices must be integers or slices",
-                ))
             }
         }
         /// Check if a weight value exists among elements.
         fn __contains__(&self, weight: f64) -> bool {
-            (0..self.len).any(|i| (self.get_weight_internal(i) - weight).abs() < 1e-10)
+            self.weights.iter().any(|&w| weights_match(w, weight))
         }
 
         /// Return an iterator over all weights.
         fn __iter__(&self) -> PyWeightIterator {
-            let weights: Vec<f64> = (0..self.len).map(|i| self.get_weight_internal(i)).collect();
-            PyWeightIterator { weights, index: 0 }
+            PyWeightIterator {
+                weights: self.weights.clone(),
+                index: 0,
+            }
         }
 
         // =====================================================================
@@ -338,16 +345,16 @@ mod python_bindings {
         /// Returns error if weight is non-positive, infinite, or NaN.
         pub fn append(&mut self, weight: f64) -> PyResult<()> {
             Self::validate_positive_weight(weight)?;
-            let log_weight = weight.log2();
+            let log_weight = to_log_weight(weight);
 
-            if self.len < self.tree.len() {
+            if self.weights.len() < self.tree.len() {
                 // Reuse a popped slot - just update the weight
-                self.tree.update(self.len, log_weight);
+                self.tree.update(self.weights.len(), log_weight);
             } else {
                 // Insert a new element
                 self.tree.insert(log_weight);
             }
-            self.len += 1;
+            self.weights.push(weight);
             Ok(())
         }
 
@@ -369,15 +376,11 @@ mod python_bindings {
         ///
         /// Returns error if the sampler is empty.
         pub fn pop(&mut self) -> PyResult<f64> {
-            if self.len == 0 {
-                return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
-                    "pop from empty list",
-                ));
-            }
-            let last_idx = self.len - 1;
-            let weight = self.get_weight_internal(last_idx);
-            self.tree.delete(last_idx);
-            self.len -= 1;
+            let weight = self
+                .weights
+                .pop()
+                .ok_or_else(|| PyIndexError::new_err("pop from empty list"))?;
+            self.tree.delete(self.weights.len());
             Ok(weight)
         }
 
@@ -388,22 +391,22 @@ mod python_bindings {
         /// Returns error if no element with this weight exists.
         #[allow(clippy::missing_errors_doc)]
         pub fn index(&self, weight: f64) -> PyResult<usize> {
-            for i in 0..self.len {
-                let w = self.get_weight_internal(i);
-                if (w - weight).abs() < 1e-10 {
-                    return Ok(i);
-                }
-            }
-            Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "{weight} is not in list"
-            )))
+            self.weights
+                .iter()
+                .position(|&w| weights_match(w, weight))
+                .ok_or_else(|| {
+                    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "{weight} is not in list"
+                    ))
+                })
         }
 
         /// Count the number of elements with the given weight.
         #[must_use]
         pub fn count(&self, weight: f64) -> usize {
-            (0..self.len)
-                .filter(|&i| (self.get_weight_internal(i) - weight).abs() < 1e-10)
+            self.weights
+                .iter()
+                .filter(|&&w| weights_match(w, weight))
                 .count()
         }
 
@@ -412,7 +415,7 @@ mod python_bindings {
         /// After calling `clear()`, the sampler will be empty (len = 0).
         pub fn clear(&mut self) {
             self.tree = MutableTree::new(vec![]);
-            self.len = 0;
+            self.weights.clear();
         }
 
         /// Sample a random index according to the weight distribution.
@@ -429,13 +432,12 @@ mod python_bindings {
         ///
         /// Returns error if the sampler is empty or all elements have weight 0.
         pub fn sample(&mut self) -> PyResult<usize> {
-            if self.len == 0 {
+            if self.weights.is_empty() {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                     "cannot sample from empty list",
                 ));
             }
-            let tree = self.tree.as_tree();
-            sample(&tree, &mut self.rng).ok_or_else(|| {
+            self.tree.sample(&mut self.rng).ok_or_else(|| {
                 PyErr::new::<pyo3::exceptions::PyValueError, _>(
                     "cannot sample: all elements have weight 0",
                 )
@@ -455,23 +457,10 @@ mod python_bindings {
         // List mutation methods (rebuild-based implementation)
         // =====================================================================
 
-        /// Helper to rebuild the tree from current weights.
-        // Methods in a `#[pymethods]` block take Python arguments, which PyO3
-        // extracts into owned values, so this cannot be a slice.
-        #[allow(clippy::needless_pass_by_value)]
+        /// Helper to rebuild the tree from a new list of weights.
         fn rebuild_from_weights(&mut self, weights: Vec<f64>) {
-            let log_weights: Vec<f64> = weights
-                .iter()
-                .map(|&w| {
-                    if w == 0.0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        w.log2()
-                    }
-                })
-                .collect();
-            self.tree = MutableTree::new(log_weights);
-            self.len = weights.len();
+            self.tree = MutableTree::new(weights.iter().copied().map(to_log_weight).collect());
+            self.weights = weights;
         }
 
         /// Delete the element at the given index.
@@ -481,10 +470,9 @@ mod python_bindings {
         /// # Errors
         ///
         /// Returns error if index is out of bounds.
-        fn __delitem__(&mut self, index: isize) -> PyResult<()> {
-            let idx = self.map_index(index)?;
-            let mut weights: Vec<f64> =
-                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+        fn __delitem__(&mut self, index: &Bound<'_, PyAny>) -> PyResult<()> {
+            let idx = self.map_index(extract_index(index)?)?;
+            let mut weights = self.weights.clone();
             weights.remove(idx);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -501,19 +489,13 @@ mod python_bindings {
         pub fn insert(&mut self, index: isize, weight: f64) -> PyResult<()> {
             Self::validate_positive_weight(weight)?;
             // Allow inserting at len (append equivalent)
+            let len = self.weights.len();
             let idx = if index < 0 {
-                let positive = (-index) as usize;
-                self.len.saturating_sub(positive)
+                len.saturating_sub(index.unsigned_abs())
             } else {
-                let idx = index as usize;
-                if idx > self.len {
-                    self.len // Clamp to end like Python
-                } else {
-                    idx
-                }
+                (index as usize).min(len) // Clamp to end like Python
             };
-            let mut weights: Vec<f64> =
-                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights = self.weights.clone();
             weights.insert(idx, weight);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -526,8 +508,7 @@ mod python_bindings {
         /// Returns error if no element with this weight exists.
         pub fn remove(&mut self, weight: f64) -> PyResult<()> {
             let idx = self.index(weight)?;
-            let mut weights: Vec<f64> =
-                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights = self.weights.clone();
             weights.remove(idx);
             self.rebuild_from_weights(weights);
             Ok(())
@@ -535,15 +516,14 @@ mod python_bindings {
 
         /// Reverse the order of elements in place.
         pub fn reverse(&mut self) {
-            let mut weights: Vec<f64> =
-                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights = self.weights.clone();
             weights.reverse();
             self.rebuild_from_weights(weights);
         }
 
         /// Return a copy of the weights as a Python list.
         fn copy(&self) -> Vec<f64> {
-            (0..self.len).map(|i| self.get_weight_internal(i)).collect()
+            self.weights.clone()
         }
 
         /// Sort the weights in place.
@@ -553,8 +533,7 @@ mod python_bindings {
         /// * `reverse` - If True, sort in descending order (default: False)
         #[pyo3(signature = (*, reverse=false))]
         pub fn sort(&mut self, reverse: bool) {
-            let mut weights: Vec<f64> =
-                (0..self.len).map(|i| self.get_weight_internal(i)).collect();
+            let mut weights = self.weights.clone();
             weights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             if reverse {
                 weights.reverse();
@@ -582,7 +561,7 @@ mod python_bindings {
             use rand::prelude::*;
             use rand_chacha::ChaCha8Rng;
 
-            let n = self.len;
+            let n = self.weights.len();
 
             // Get log weights from tree
             let log_weights: Vec<f64> = (0..n)
@@ -626,14 +605,14 @@ mod python_bindings {
 
             // Helper to do sampling with a given RNG using the actual tree-based algorithm
             fn do_sampling<R: Rng>(
-                tree: &crate::core::Tree,
+                tree: &MutableTree,
                 rng: &mut R,
                 num_samples: usize,
                 n: usize,
             ) -> Vec<usize> {
                 let mut observed = vec![0usize; n];
                 for _ in 0..num_samples {
-                    if let Some(idx) = sample(tree, rng) {
+                    if let Some(idx) = tree.sample(rng) {
                         if idx < n {
                             observed[idx] += 1;
                         }
@@ -643,15 +622,15 @@ mod python_bindings {
             }
 
             // Count observed occurrences by sampling using the tree-based algorithm
-            let tree = self.tree.as_tree();
+            let tree = &self.tree;
             let observed = seed.map_or_else(
                 || {
                     let mut rng = rand::thread_rng();
-                    do_sampling(&tree, &mut rng, num_samples, n)
+                    do_sampling(tree, &mut rng, num_samples, n)
                 },
                 |s| {
                     let mut rng = ChaCha8Rng::seed_from_u64(s);
-                    do_sampling(&tree, &mut rng, num_samples, n)
+                    do_sampling(tree, &mut rng, num_samples, n)
                 },
             );
 
@@ -948,24 +927,52 @@ mod python_bindings {
         keys: Vec<String>,
         /// Maps keys to their index in the vec
         key_to_index: HashMap<String, usize>,
-        /// The tree stores weights at corresponding indices
+        /// The weights exactly as given, at the indices of their keys
+        weights: Vec<f64>,
+        /// The tree stores log-weights at corresponding indices. It may hold
+        /// more elements than `keys`: deleted slots that later inserts reuse.
         tree: MutableTree,
         /// Internal random number generator
         rng: ChaCha8Rng,
     }
 
     impl SamplerDict {
-        /// Get the weight at an internal index.
-        fn get_weight_internal(&self, internal_idx: usize) -> f64 {
-            self.tree
-                .element_log_weight(internal_idx)
-                .map_or(0.0, |lw| {
-                    if lw == f64::NEG_INFINITY {
-                        0.0
-                    } else {
-                        lw.exp2()
-                    }
-                })
+        /// Read the key-weight pairs of a Python dict, in its order.
+        fn collect_items(mapping: &Bound<'_, PyDict>) -> PyResult<Vec<(String, f64)>> {
+            let items: Vec<(String, f64)> = mapping
+                .iter()
+                .map(|(key, weight)| Ok((key.extract()?, weight.extract()?)))
+                .collect::<PyResult<_>>()?;
+            for &(_, weight) in &items {
+                Self::validate_weight(weight)?;
+            }
+            Ok(items)
+        }
+
+        /// Set the weight for a key, inserting the key if it is new.
+        ///
+        /// The weight must already have been validated.
+        fn set_weight(&mut self, key: &str, weight: f64) {
+            let log_weight = to_log_weight(weight);
+
+            if let Some(&idx) = self.key_to_index.get(key) {
+                // Update existing key's weight
+                self.weights[idx] = weight;
+                self.tree.update(idx, log_weight);
+            } else {
+                // Insert new key
+                let new_idx = self.keys.len();
+                self.keys.push(key.to_string());
+                self.weights.push(weight);
+                self.key_to_index.insert(key.to_string(), new_idx);
+
+                // Reuse deleted slot if available, otherwise insert new
+                if new_idx < self.tree.len() {
+                    self.tree.update(new_idx, log_weight);
+                } else {
+                    self.tree.insert(log_weight);
+                }
+            }
         }
 
         /// Validate a weight value (must be non-negative and finite).
@@ -998,41 +1005,24 @@ mod python_bindings {
         /// Returns error if any weight is negative, infinite, or NaN.
         #[new]
         #[pyo3(signature = (weights=None, *, seed=None))]
-        #[allow(clippy::needless_pass_by_value)]
-        pub fn new(weights: Option<HashMap<String, f64>>, seed: Option<u64>) -> PyResult<Self> {
+        pub fn new(weights: Option<&Bound<'_, PyDict>>, seed: Option<u64>) -> PyResult<Self> {
             let rng = seed.map_or_else(ChaCha8Rng::from_entropy, ChaCha8Rng::seed_from_u64);
 
-            let weights = weights.unwrap_or_default();
+            // Keys take the dict's own order, so that the same dict and seed
+            // always give the same samples.
+            let items = weights.map(Self::collect_items).transpose()?;
 
-            // Validate all weights first
-            for &w in weights.values() {
-                Self::validate_weight(w)?;
-            }
-
-            let mut keys = Vec::with_capacity(weights.len());
-            let mut key_to_index = HashMap::with_capacity(weights.len());
-            let mut log_weights = Vec::with_capacity(weights.len());
-
-            for (key, weight) in weights {
-                let idx = keys.len();
-                keys.push(key.clone());
-                key_to_index.insert(key, idx);
-                let log_weight = if weight == 0.0 {
-                    f64::NEG_INFINITY
-                } else {
-                    weight.log2()
-                };
-                log_weights.push(log_weight);
-            }
-
-            let tree = MutableTree::new(log_weights);
-
-            Ok(Self {
-                keys,
-                key_to_index,
-                tree,
+            let mut result = Self {
+                keys: Vec::new(),
+                key_to_index: HashMap::new(),
+                weights: Vec::new(),
+                tree: MutableTree::new(vec![]),
                 rng,
-            })
+            };
+            for (key, weight) in items.unwrap_or_default() {
+                result.set_weight(&key, weight);
+            }
+            Ok(result)
         }
 
         /// Return the number of keys.
@@ -1048,7 +1038,7 @@ mod python_bindings {
         /// Returns `KeyError` if the key is not present.
         fn __getitem__(&self, key: &str) -> PyResult<f64> {
             match self.key_to_index.get(key) {
-                Some(&idx) => Ok(self.get_weight_internal(idx)),
+                Some(&idx) => Ok(self.weights[idx]),
                 None => Err(PyErr::new::<pyo3::exceptions::PyKeyError, _>(
                     key.to_string(),
                 )),
@@ -1067,30 +1057,7 @@ mod python_bindings {
         /// Returns `ValueError` if weight is negative, infinite, or NaN.
         fn __setitem__(&mut self, key: &str, weight: f64) -> PyResult<()> {
             Self::validate_weight(weight)?;
-            let log_weight = if weight == 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                weight.log2()
-            };
-
-            if let Some(&idx) = self.key_to_index.get(key) {
-                // Update existing key's weight
-                self.tree.update(idx, log_weight);
-            } else {
-                // Insert new key
-                let new_idx = self.keys.len();
-                self.keys.push(key.to_string());
-                self.key_to_index.insert(key.to_string(), new_idx);
-
-                // Reuse deleted slot if available, otherwise insert new
-                if new_idx < self.tree.len() {
-                    // Reuse a deleted slot
-                    self.tree.update(new_idx, log_weight);
-                } else {
-                    // Insert a new element at the end
-                    self.tree.insert(log_weight);
-                }
-            }
+            self.set_weight(key, weight);
             Ok(())
         }
 
@@ -1109,6 +1076,7 @@ mod python_bindings {
             };
 
             let last_idx = self.keys.len() - 1;
+            self.weights.swap_remove(idx);
 
             if idx == last_idx {
                 // Deleting the last element - simple pop
@@ -1157,17 +1125,15 @@ mod python_bindings {
 
         /// Return a list of all weights (values).
         fn values(&self) -> Vec<f64> {
-            (0..self.keys.len())
-                .map(|i| self.get_weight_internal(i))
-                .collect()
+            self.weights.clone()
         }
 
         /// Return a list of (key, weight) tuples.
         fn items(&self) -> Vec<(String, f64)> {
             self.keys
                 .iter()
-                .enumerate()
-                .map(|(i, k)| (k.clone(), self.get_weight_internal(i)))
+                .cloned()
+                .zip(self.weights.iter().copied())
                 .collect()
         }
 
@@ -1181,7 +1147,7 @@ mod python_bindings {
         fn get(&self, key: &str, default: Option<f64>) -> Option<f64> {
             self.key_to_index
                 .get(key)
-                .map(|&idx| self.get_weight_internal(idx))
+                .map(|&idx| self.weights[idx])
                 .or(default)
         }
 
@@ -1200,11 +1166,12 @@ mod python_bindings {
         ///
         /// # Errors
         ///
-        /// Returns `ValueError` if any weight is invalid.
-        #[allow(clippy::needless_pass_by_value)]
-        fn update(&mut self, other: HashMap<String, f64>) -> PyResult<()> {
-            for (key, weight) in other {
-                self.__setitem__(&key, weight)?;
+        /// Returns `ValueError` if any weight is invalid, in which case the
+        /// dictionary is left unchanged.
+        fn update(&mut self, other: &Bound<'_, PyDict>) -> PyResult<()> {
+            // Read and validate everything before changing anything.
+            for (key, weight) in Self::collect_items(other)? {
+                self.set_weight(&key, weight);
             }
             Ok(())
         }
@@ -1213,6 +1180,7 @@ mod python_bindings {
         fn clear(&mut self) {
             self.keys.clear();
             self.key_to_index.clear();
+            self.weights.clear();
             self.tree = MutableTree::new(vec![]);
         }
 
@@ -1225,7 +1193,7 @@ mod python_bindings {
         /// Returns `ValueError` if the weight is invalid.
         fn setdefault(&mut self, key: &str, default: f64) -> PyResult<f64> {
             if let Some(&idx) = self.key_to_index.get(key) {
-                Ok(self.get_weight_internal(idx))
+                Ok(self.weights[idx])
             } else {
                 self.__setitem__(key, default)?;
                 Ok(default)
@@ -1246,8 +1214,7 @@ mod python_bindings {
                     "cannot sample from empty dict",
                 ));
             }
-            let tree = self.tree.as_tree();
-            match sample(&tree, &mut self.rng) {
+            match self.tree.sample(&mut self.rng) {
                 Some(idx) => Ok(self.keys[idx].clone()),
                 None => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                     "cannot sample: all weights are 0",
@@ -1261,14 +1228,21 @@ mod python_bindings {
         }
 
         /// Return a string representation.
-        fn __repr__(&self) -> String {
-            let items: Vec<String> = self
+        ///
+        /// Keys and weights are written as Python writes them, so that the
+        /// result is a valid Python expression.
+        fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+            let items = self
                 .keys
                 .iter()
-                .enumerate()
-                .map(|(i, k)| format!("{:?}: {}", k, self.get_weight_internal(i)))
-                .collect();
-            format!("SamplerDict({{{}}})", items.join(", "))
+                .zip(&self.weights)
+                .map(|(key, &weight)| {
+                    let key = PyString::new(py, key).repr()?;
+                    let weight = PyFloat::new(py, weight).repr()?;
+                    Ok(format!("{key}: {weight}"))
+                })
+                .collect::<PyResult<Vec<String>>>()?;
+            Ok(format!("SamplerDict({{{}}})", items.join(", ")))
         }
     }
 

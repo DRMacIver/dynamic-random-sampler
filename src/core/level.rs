@@ -15,7 +15,7 @@
 //! - **Basic (b=0, d=2)**: Root ranges have degree 1, non-roots have degree >= 2
 //! - **Optimized (b=0.4, d=32)**: Root ranges have degree < 32, non-roots have degree >= 32
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::core::{
     compute_range_number, is_deleted_weight, log_sum_exp, OptimizationConfig, Range,
@@ -38,8 +38,9 @@ pub struct Level {
     /// The level number (1-indexed; level 0 is the implicit element level)
     level_number: usize,
     /// All ranges at this level, keyed by their range number j
-    /// A range `$R_j^{(\ell)}$` is stored at key j
-    ranges: HashMap<i32, Range>,
+    /// A range `$R_j^{(\ell)}$` is stored at key j. Ordered, so that iterating
+    /// over the ranges (and so sampling with a seeded generator) is deterministic.
+    ranges: BTreeMap<i32, Range>,
     /// Cache of total weight of all root ranges
     cached_root_total_log_weight: Option<f64>,
     /// Optimization configuration (tolerance and degree bound)
@@ -66,7 +67,7 @@ impl Level {
         assert!(level_number >= 1, "Level number must be at least 1");
         Self {
             level_number,
-            ranges: HashMap::new(),
+            ranges: BTreeMap::new(),
             cached_root_total_log_weight: None,
             config,
         }

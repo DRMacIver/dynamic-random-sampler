@@ -20,7 +20,7 @@ use rand::Rng;
 #[cfg(feature = "debug-timeout")]
 use crate::core::debug::dump_range_state;
 use crate::core::debug::{IterationCounter, TimeoutGuard};
-use crate::core::{Range, Tree};
+use crate::core::{Level, Range, Tree};
 
 /// Maximum iterations for rejection sampling before considering it stuck.
 /// This is a safety limit - normal operation should never approach this.
@@ -92,37 +92,24 @@ fn gumbel_max_sample<R: Rng>(log_weights: impl Iterator<Item = f64>, rng: &mut R
 /// With `debug-timeout` feature: panics if the operation exceeds 1 second.
 /// Always panics if rejection sampling exceeds `MAX_REJECTION_ITERATIONS`.
 pub fn sample<R: Rng>(tree: &Tree, rng: &mut R) -> Option<usize> {
+    sample_from_levels(tree.level_slice(), rng)
+}
+
+/// Sample a random element from a forest given as its levels (level 1 first).
+///
+/// This is the algorithm behind [`sample`]; it is shared with
+/// [`MutableTree::sample`](crate::core::MutableTree::sample), which samples
+/// from its incrementally maintained levels without building a [`Tree`].
+///
+/// Returns `None` if there are no levels or no element has positive weight.
+pub(crate) fn sample_from_levels<R: Rng>(levels: &[Level], rng: &mut R) -> Option<usize> {
     let _guard = TimeoutGuard::new("sample");
 
-    if tree.is_empty() {
-        return None;
-    }
-
-    // Debug: dump tree state if we're in debug mode
-    #[cfg(feature = "debug-timeout")]
-    {
-        if tree.len() > 1000 {
-            eprintln!(
-                "[DEBUG] sample() called on tree with {} elements",
-                tree.len()
-            );
-        }
-    }
-
     // Step 1: Select a level table with probability proportional to its weight
-    let level_num = select_level(tree, rng)?;
+    let level_num = select_level(levels, rng)?;
 
-    // Debug assertion: level should be valid
-    debug_assert!(
-        level_num >= 1 && level_num <= tree.max_level(),
-        "Invalid level {} selected (max={})",
-        level_num,
-        tree.max_level()
-    );
-
-    // Step 2: Select a root range from the level using first-fit
-    let level = tree.get_level(level_num)?;
-    let range = select_root_range(level, rng)?;
+    // Step 2: Select a root range from the level
+    let range = select_root_range(&levels[level_num - 1], rng)?;
 
     // Debug assertion: range should have children
     debug_assert!(
@@ -133,20 +120,15 @@ pub fn sample<R: Rng>(tree: &Tree, rng: &mut R) -> Option<usize> {
     );
 
     // Step 3: Walk down the tree to select an element
-    walk_down(tree, level_num, range, rng)
+    walk_down(levels, level_num, range, rng)
 }
 
 /// Select a level with probability proportional to its root total weight.
 ///
 /// Uses the Gumbel-max trick to sample in log space, avoiding overflow
-/// for extreme weight ranges.
-fn select_level<R: Rng>(tree: &Tree, rng: &mut R) -> Option<usize> {
-    let max_level = tree.max_level();
-    // Invariant: sample() checks tree.is_empty() before calling this
-    debug_assert!(max_level > 0, "select_level called on empty tree");
-
-    // Get log-weights for each level
-    let level_weights = (1..=max_level).map(|l| tree.level_root_total(l));
+/// for extreme weight ranges. Returns the 1-indexed level number.
+fn select_level<R: Rng>(levels: &[Level], rng: &mut R) -> Option<usize> {
+    let level_weights = levels.iter().map(Level::compute_root_total_log_weight);
 
     // Use Gumbel-max to sample a level (returns 0-indexed, convert to 1-indexed)
     gumbel_max_sample(level_weights, rng).map(|idx| idx + 1)
@@ -161,7 +143,7 @@ fn select_level<R: Rng>(tree: &Tree, rng: &mut R) -> Option<usize> {
 /// within ranges to correct the distribution. However, this only works when ranges
 /// have multiple elements. For small trees or ranges with single elements, we must
 /// select proportional to actual weight to ensure correct sampling distribution.
-fn select_root_range<'a, R: Rng>(level: &'a crate::core::Level, rng: &mut R) -> Option<&'a Range> {
+fn select_root_range<'a, R: Rng>(level: &'a Level, rng: &mut R) -> Option<&'a Range> {
     // Single-pass Gumbel-max sampling without Vec allocation
     let mut best_range: Option<&'a Range> = None;
     let mut best_value = f64::NEG_INFINITY;
@@ -201,7 +183,7 @@ fn select_root_range<'a, R: Rng>(level: &'a crate::core::Level, rng: &mut R) -> 
 ///
 /// Panics if we walk more levels than exist in the tree (indicates corruption).
 fn walk_down<R: Rng>(
-    tree: &Tree,
+    levels: &[Level],
     start_level: usize,
     start_range: &Range,
     rng: &mut R,
@@ -213,7 +195,7 @@ fn walk_down<R: Rng>(
 
     // Track iterations to detect infinite loops
     let mut level_iterations = 0;
-    let max_level_iterations = tree.max_level() + 10; // Allow some slack
+    let max_level_iterations = levels.len() + 10; // Allow some slack
 
     loop {
         level_iterations += 1;
@@ -226,7 +208,7 @@ fn walk_down<R: Rng>(
             max_level_iterations,
             start_level,
             current_level,
-            tree.max_level()
+            levels.len()
         );
 
         // At level 1, children are elements - sample directly
@@ -250,8 +232,7 @@ fn walk_down<R: Rng>(
         #[allow(clippy::cast_possible_wrap)]
         let child_range_number = child_index as i32;
 
-        let next_level = tree.get_level(current_level - 1)?;
-        let next_range = next_level.get_range(child_range_number)?;
+        let next_range = levels[current_level - 2].get_range(child_range_number)?;
 
         // Debug assertion: next_range should exist
         debug_assert!(
@@ -556,7 +537,7 @@ mod tests {
         let tree = Tree::new(vec![0.0, 2.0]); // different ranges -> single level
         let mut rng = make_rng();
 
-        let level = select_level(&tree, &mut rng);
+        let level = select_level(tree.level_slice(), &mut rng);
         assert_eq!(level, Some(1));
     }
 

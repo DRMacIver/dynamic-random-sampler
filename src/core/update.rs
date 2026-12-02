@@ -26,6 +26,7 @@
 //! This achieves O(log* N) amortized expected update time.
 
 use crate::core::debug::TimeoutGuard;
+use crate::core::sampler::sample_from_levels;
 use crate::core::{
     compute_range_number, is_deleted_weight, Level, OptimizationConfig, Range, Tree,
     DELETED_LOG_WEIGHT,
@@ -170,10 +171,19 @@ impl MutableTree {
         self.levels.len()
     }
 
-    /// Get a reference to the underlying tree for sampling.
+    /// Sample a random element according to the current weights.
     ///
-    /// Note: This creates a new Tree - for efficiency, consider caching
-    /// or using the mutable tree directly for sampling.
+    /// Returns the index of the sampled element, or `None` if no element has
+    /// positive weight. Samples from the incrementally maintained levels, in
+    /// `O(log* N)` expected time.
+    pub fn sample<R: rand::Rng>(&self, rng: &mut R) -> Option<usize> {
+        sample_from_levels(&self.levels, rng)
+    }
+
+    /// Build an immutable [`Tree`] from the current weights.
+    ///
+    /// Note: this builds a new tree from every element, taking linear time.
+    /// To sample, use [`sample`](Self::sample) instead.
     #[must_use]
     pub fn as_tree(&self) -> Tree {
         Tree::with_config(self.element_log_weights.clone(), self.config)
@@ -269,8 +279,8 @@ impl MutableTree {
     /// * `index` - The element index to delete
     ///
     /// # Returns
-    /// `true` if the delete was successful, `false` if index is out of bounds
-    /// or element was already deleted.
+    /// `true` if the element is now deleted (including if it already was),
+    /// `false` if index is out of bounds.
     pub fn delete(&mut self, index: usize) -> bool {
         let _guard = TimeoutGuard::new("delete");
 
