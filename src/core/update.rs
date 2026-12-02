@@ -27,7 +27,8 @@
 
 use crate::core::debug::TimeoutGuard;
 use crate::core::{
-    compute_range_number, is_deleted_weight, Level, OptimizationConfig, Tree, DELETED_LOG_WEIGHT,
+    compute_range_number, is_deleted_weight, Level, OptimizationConfig, Range, Tree,
+    DELETED_LOG_WEIGHT,
 };
 
 /// A mutable tree that supports weight updates.
@@ -206,84 +207,41 @@ impl MutableTree {
             return self.delete(index);
         }
 
-        let was_deleted = self.is_deleted(index);
-        let old_range = self.element_ranges[index];
+        // A deleted element is in no range; updating it "undeletes" it.
+        let old_range = (!self.is_deleted(index)).then(|| self.element_ranges[index]);
 
         // Update the element weight
         self.element_log_weights[index] = new_log_weight;
 
-        // Handle undelete case - restoring a deleted element
-        // This is like an insert but at an existing index
-        if was_deleted {
-            let new_range = compute_range_number(new_log_weight);
-            self.element_ranges[index] = new_range;
-
-            // Levels should always exist if we have elements (invariant)
-            debug_assert!(
-                !self.levels.is_empty(),
-                "Levels empty during undelete - tree invariant violated"
-            );
-
-            // Check if range was root before insertion
-            let was_root = self
-                .levels
-                .first()
-                .is_some_and(|l| l.is_root_range(new_range));
-
-            if let Some(level) = self.levels.get_mut(0) {
-                level.insert_child(index, new_log_weight);
+        if let Some(old_range) = old_range {
+            // With tolerance b, range j accepts weights in [(1-b)*2^(j-1), (2+b)*2^(j-1))
+            if self
+                .config
+                .weight_in_tolerated_range(old_range, new_log_weight)
+            {
+                // Lazy update: just update the weight in the current range
+                self.levels[0]
+                    .get_range_mut(old_range)
+                    .expect("a live element is always in its cached range")
+                    .update_child_weight(index, new_log_weight);
+                self.sync_parent_entry(1, old_range);
+                self.trim_empty_levels();
+                return true;
             }
-
-            // Check if range is now non-root
-            let is_non_root = self
-                .levels
-                .first()
-                .is_some_and(|l| !l.is_root_range(new_range));
-
-            // Propagate structural change if needed
-            if was_root && is_non_root {
-                self.propagate_insert(1, new_range, new_log_weight);
-            } else if !was_root && is_non_root {
-                self.propagate_weight_changes(1, new_range);
-            }
-
-            return true;
+            self.levels[0].remove_child(old_range, index);
         }
 
-        // Check if the new weight is within the tolerated interval of the current range
-        // With tolerance b, range j accepts weights in [(1-b)*2^(j-1), (2+b)*2^(j-1))
-        let stays_in_range = self
-            .config
-            .weight_in_tolerated_range(old_range, new_log_weight);
+        // Element needs to move to (or, if undeleting, enter) a different range
+        let new_range = compute_range_number(new_log_weight);
+        self.element_ranges[index] = new_range;
+        self.level1_mut().insert_child(index, new_log_weight);
 
-        // Check if range still exists (may have been cleaned up during tree maintenance)
-        let range_exists = self
-            .levels
-            .first()
-            .is_some_and(|l| l.get_range(old_range).is_some());
-
-        if stays_in_range && range_exists {
-            // Lazy update: just update the weight in the current range
-            let level = self.levels.get_mut(0).expect("level 0 must exist");
-            let range = level
-                .get_range_mut(old_range)
-                .expect("range must exist (just checked)");
-            range.update_child_weight(index, new_log_weight);
-
-            // Propagate weight changes up (but no structural changes)
-            self.propagate_weight_changes(1, old_range);
-        } else {
-            // Element needs to move to a different range
-            let new_range = compute_range_number(new_log_weight);
-            self.element_ranges[index] = new_range;
-
-            if let Some(level) = self.levels.get_mut(0) {
-                level.remove_child(old_range, index);
-                level.insert_child(index, new_log_weight);
-            }
-            // Propagate structural changes for both ranges
-            self.propagate_structure_changes(1, old_range, new_range);
+        // Both ranges changed, so both need their parent entries refreshed
+        if let Some(old_range) = old_range {
+            self.sync_parent_entry(1, old_range);
         }
+        self.sync_parent_entry(1, new_range);
+        self.trim_empty_levels();
 
         true
     }
@@ -327,94 +285,16 @@ impl MutableTree {
 
         let old_range = self.element_ranges[index];
 
-        // Check if range was non-root before deletion
-        let was_non_root = self
-            .levels
-            .first()
-            .is_some_and(|l| !l.is_root_range(old_range));
-
         // Set to deleted
         self.element_log_weights[index] = DELETED_LOG_WEIGHT;
         self.element_ranges[index] = i32::MIN; // Sentinel for "no range"
 
-        // Remove from the range at level 1
-        if let Some(level) = self.levels.get_mut(0) {
-            level.remove_child(old_range, index);
-        }
-
-        // Check if range is now root (or empty)
-        let is_root_or_empty = self
-            .levels
-            .first()
-            .is_none_or(|l| l.is_root_range(old_range) || l.get_range(old_range).is_none());
-
-        // If range transitioned from non-root to root/empty, propagate deletion
-        if was_non_root && is_root_or_empty {
-            self.propagate_delete(1, old_range);
-        } else if was_non_root {
-            // Still non-root, just update the weight in parent
-            self.propagate_weight_changes(1, old_range);
-        }
+        // Remove from the range at level 1 and bring the levels above up to date
+        self.levels[0].remove_child(old_range, index);
+        self.sync_parent_entry(1, old_range);
+        self.trim_empty_levels();
 
         true
-    }
-
-    /// Propagate structural change when a range becomes root or empty.
-    /// This removes the range from the parent level and continues propagating up.
-    ///
-    /// `level_num` is 1-indexed: level 1 = `self.levels[0]`, level 2 = `self.levels[1]`, etc.
-    fn propagate_delete(&mut self, level_num: usize, range_number: i32) {
-        let _guard = TimeoutGuard::new("propagate_delete");
-
-        // level_num is 1-indexed, so level_idx is the actual vector index
-        let level_idx = level_num - 1;
-
-        // If no parent level exists, nothing to do (recursion base case)
-        if level_idx >= self.levels.len() {
-            return;
-        }
-
-        // Get the parent range number by looking at where this range is stored
-        // The range is stored as a child in a parent range at level_num + 1
-        // with child_idx = range_number
-        #[allow(clippy::cast_sign_loss)]
-        let child_idx = range_number as usize;
-
-        // Find which parent range contains this child
-        let parent_range_number = self.levels.get(level_idx).and_then(|l| {
-            l.ranges()
-                .find(|(_, r)| r.children().any(|(idx, _)| idx == child_idx))
-                .map(|(j, _)| j)
-        });
-
-        let Some(parent_range) = parent_range_number else {
-            return; // Child not found in any parent range
-        };
-
-        // Check if parent range was non-root before
-        let parent_was_non_root = self
-            .levels
-            .get(level_idx)
-            .is_some_and(|l| !l.is_root_range(parent_range));
-
-        // Remove this range from the parent level
-        if let Some(parent_level) = self.levels.get_mut(level_idx) {
-            parent_level.remove_child(parent_range, child_idx);
-        }
-
-        // Check if parent is now root (or empty)
-        let parent_is_root_or_empty = self
-            .levels
-            .get(level_idx)
-            .is_none_or(|l| l.is_root_range(parent_range) || l.get_range(parent_range).is_none());
-
-        // Propagate up if parent changed from non-root to root/empty
-        if parent_was_non_root && parent_is_root_or_empty {
-            self.propagate_delete(level_num + 1, parent_range);
-        } else if parent_was_non_root {
-            // Parent still has 2+ children after removing one, just update its weight
-            self.propagate_weight_changes(level_num, parent_range);
-        }
     }
 
     /// Check if an element has been deleted.
@@ -468,194 +348,85 @@ impl MutableTree {
         let range_number = compute_range_number(log_weight);
         self.element_ranges.push(range_number);
 
-        // Insert into level 1
-        if self.levels.is_empty() {
-            // First element - create level 1
-            let level1 = Level::with_config(1, self.config);
-            self.levels.push(level1);
-        }
-
-        // Check if range was root before insertion
-        let was_root = self
-            .levels
-            .first()
-            .is_some_and(|l| l.is_root_range(range_number));
-
-        if let Some(level) = self.levels.get_mut(0) {
-            level.insert_child(new_index, log_weight);
-        }
-
-        // Check if range is now non-root (transitioned from root)
-        let is_non_root = self
-            .levels
-            .first()
-            .is_some_and(|l| !l.is_root_range(range_number));
-
-        // Only propagate if structure changed (root -> non-root)
-        if was_root && is_non_root {
-            self.propagate_insert(1, range_number, log_weight);
-        } else if !was_root && is_non_root {
-            // Range was already non-root, just update its weight in parent
-            self.propagate_weight_changes(1, range_number);
-        }
+        self.level1_mut().insert_child(new_index, log_weight);
+        self.sync_parent_entry(1, range_number);
+        self.trim_empty_levels();
 
         new_index
     }
 
-    /// Propagate structural change when a range becomes non-root.
-    /// This adds the range to the next level and continues propagating up.
-    fn propagate_insert(&mut self, level_num: usize, range_number: i32, range_log_weight: f64) {
-        let _guard = TimeoutGuard::new("propagate_insert");
-
-        // Ensure next level exists
-        if level_num >= self.levels.len() {
-            let next_level = Level::with_config(level_num + 1, self.config);
-            self.levels.push(next_level);
+    /// Get level 1, creating it if the tree has never held a live element.
+    fn level1_mut(&mut self) -> &mut Level {
+        if self.levels.is_empty() {
+            self.levels.push(Level::with_config(1, self.config));
         }
+        &mut self.levels[0]
+    }
 
-        // Get the parent range number for this range's total weight
-        let total_weight = self
-            .levels
-            .get(level_num - 1)
-            .and_then(|l| l.get_range(range_number))
-            .map_or(
-                range_log_weight,
-                super::range::Range::compute_total_log_weight,
-            );
-
-        let parent_range_number = compute_range_number(total_weight);
-
-        // Check if parent range was root before
-        let parent_was_root = self
-            .levels
-            .get(level_num)
-            .is_some_and(|l| l.is_root_range(parent_range_number));
-
-        // Add or update this range in the parent level
+    /// Bring the next level's entry for a range back in line with the range.
+    ///
+    /// Must be called for every range whose children (or their weights) have
+    /// changed. Afterwards the range is recorded in level `level_num + 1` if
+    /// and only if it is non-root, with its current total weight, in a parent
+    /// range that tolerates that weight. Any parent range this touches is
+    /// synced in turn, so the change reaches every level above.
+    ///
+    /// `level_num` is 1-indexed: level 1 = `self.levels[0]`, level 2 = `self.levels[1]`, etc.
+    fn sync_parent_entry(&mut self, level_num: usize, range_number: i32) {
         #[allow(clippy::cast_sign_loss)]
         let child_idx = range_number as usize;
-        if let Some(parent_level) = self.levels.get_mut(level_num) {
-            parent_level.upsert_child(child_idx, total_weight);
-        }
 
-        // Check if parent is now non-root
-        let parent_is_non_root = self
+        // What the next level should record: the total weight of the range if
+        // it is non-root, nothing if it is a root or no longer exists.
+        let level = &self.levels[level_num - 1];
+        let desired = level
+            .get_range(range_number)
+            .filter(|_| !level.is_root_range(range_number))
+            .map(Range::compute_total_log_weight);
+
+        // Where the next level currently records it, if anywhere.
+        let current = self
             .levels
             .get(level_num)
-            .is_some_and(|l| !l.is_root_range(parent_range_number));
+            .and_then(|parent_level| parent_level.find_child_range(child_idx));
 
-        // Propagate up if parent changed from root to non-root
-        if parent_was_root && parent_is_non_root {
-            self.propagate_insert(level_num + 1, parent_range_number, total_weight);
-        }
-    }
-
-    /// Propagate weight changes up the tree when an element's weight changes
-    /// but it stays in the same range.
-    ///
-    /// Note: Root status changes (root <-> non-root) are handled by
-    /// `propagate_insert`, `propagate_delete`, and `propagate_structure_changes`.
-    /// This function only propagates weight updates through existing non-root ranges.
-    fn propagate_weight_changes(&mut self, level_num: usize, range_number: i32) {
-        // Invariants: always called with level >= 1, and levels is never empty
-        debug_assert!(
-            level_num >= 1,
-            "propagate_weight_changes called with level 0"
-        );
-        debug_assert!(
-            level_num <= self.levels.len(),
-            "propagate_weight_changes called with level {} but only {} levels exist",
-            level_num,
-            self.levels.len()
-        );
-
-        // Base case: at or past the top level
-        if level_num >= self.levels.len() {
-            return;
-        }
-
-        // Get the range and recompute its total weight
-        // Invariant: range must exist since we're propagating weight for it
-        let level = &mut self.levels[level_num - 1];
-        let range = level
-            .get_range_mut(range_number)
-            .expect("propagate_weight_changes called for non-existent range");
-        let new_weight = range.total_log_weight();
-
-        // Check if this range is a root - if so, no parent to update
-        let is_root = range.is_root();
-
-        // Non-root ranges need to update their parent
-        if !is_root && level_num < self.levels.len() {
-            // Deleted weight means the range is empty - handled by propagate_delete
-            debug_assert!(
-                !is_deleted_weight(new_weight),
-                "Non-root range {range_number} at level {level_num} has deleted weight"
-            );
-
-            // Update weight in parent level
-            #[allow(clippy::cast_sign_loss)]
-            let child_idx = range_number as usize;
-            let parent_range_number = compute_range_number(new_weight);
-
-            // Update parent range if it exists
-            // Note: parent range may not exist yet during tree construction or
-            // may have been removed during concurrent deletions
-            let should_propagate = self.levels.get_mut(level_num).is_some_and(|parent_level| {
-                parent_level
-                    .get_range_mut(parent_range_number)
-                    .is_some_and(|parent_range| {
-                        parent_range.update_child_weight(child_idx, new_weight);
-                        true
-                    })
-            });
-
-            // Continue propagating up only if parent range exists
-            if should_propagate {
-                self.propagate_weight_changes(level_num + 1, parent_range_number);
+        match (current, desired) {
+            (None, None) => {}
+            (Some(parent_range), None) => {
+                self.levels[level_num].remove_child(parent_range, child_idx);
+                self.sync_parent_entry(level_num + 1, parent_range);
+            }
+            (Some(parent_range), Some(total))
+                if self.config.weight_in_tolerated_range(parent_range, total) =>
+            {
+                self.levels[level_num]
+                    .get_range_mut(parent_range)
+                    .expect("find_child_range returned this range")
+                    .update_child_weight(child_idx, total);
+                self.sync_parent_entry(level_num + 1, parent_range);
+            }
+            (current, Some(total)) => {
+                if level_num == self.levels.len() {
+                    self.levels
+                        .push(Level::with_config(level_num + 1, self.config));
+                }
+                let parent_level = &mut self.levels[level_num];
+                if let Some(old_parent_range) = current {
+                    parent_level.remove_child(old_parent_range, child_idx);
+                }
+                parent_level.insert_child(child_idx, total);
+                if let Some(old_parent_range) = current {
+                    self.sync_parent_entry(level_num + 1, old_parent_range);
+                }
+                self.sync_parent_entry(level_num + 1, compute_range_number(total));
             }
         }
     }
 
-    /// Propagate structural changes when an element moves between ranges.
-    /// `old_range` may transition to root (like delete), `new_range` may transition to non-root (like insert).
-    fn propagate_structure_changes(&mut self, level_num: usize, old_range: i32, new_range: i32) {
-        let _guard = TimeoutGuard::new("propagate_structure_changes");
-
-        // Check old range: did it transition from non-root to root?
-        let old_is_root_or_empty = self
-            .levels
-            .get(level_num - 1)
-            .is_none_or(|l| l.is_root_range(old_range) || l.get_range(old_range).is_none());
-
-        // The element was already removed from old_range by update()
-        // If old_range became root/empty, propagate deletion
-        // (We assume it was non-root before, otherwise no structural change needed)
-        if old_is_root_or_empty && level_num <= self.levels.len() {
-            self.propagate_delete(level_num, old_range);
-        }
-
-        // Check new range: did it transition from root to non-root?
-        let new_is_non_root = self
-            .levels
-            .get(level_num - 1)
-            .is_some_and(|l| !l.is_root_range(new_range));
-
-        // If new_range became non-root, we need to add it to the parent level
-        // Get the total weight of the new range
-        if new_is_non_root {
-            let total_weight = self
-                .levels
-                .get(level_num - 1)
-                .and_then(|l| l.get_range(new_range))
-                .map_or(
-                    f64::NEG_INFINITY,
-                    super::range::Range::compute_total_log_weight,
-                );
-
-            if !is_deleted_weight(total_weight) {
-                self.propagate_insert(level_num, new_range, total_weight);
-            }
+    /// Drop levels above the first that no longer contain any ranges.
+    fn trim_empty_levels(&mut self) {
+        while self.levels.len() > 1 && self.levels.last().is_some_and(Level::is_empty) {
+            self.levels.pop();
         }
     }
 
@@ -2154,7 +1925,11 @@ mod tests {
         let tree = MutableTree::new(vec![1.0, 2.0, 3.0, 0.5]);
 
         let log_probs = tree.log_probabilities();
-        let sum: f64 = log_probs.iter().filter(|&&lp| lp.is_finite()).map(|&lp| lp.exp2()).sum();
+        let sum: f64 = log_probs
+            .iter()
+            .filter(|&&lp| lp.is_finite())
+            .map(|&lp| lp.exp2())
+            .sum();
 
         assert_relative_eq!(sum, 1.0, epsilon = 1e-10);
     }

@@ -136,50 +136,6 @@ impl Level {
         range.add_child(child_index, child_log_weight);
     }
 
-    /// Insert or update a child in this level.
-    ///
-    /// If the child already exists in some range:
-    /// - If it's in the correct range (based on weight), update the weight
-    /// - If it's in the wrong range, move it to the correct range
-    ///
-    /// If the child doesn't exist, insert it into the correct range.
-    ///
-    /// # Arguments
-    /// * `child_index` - The child's index
-    /// * `child_log_weight` - The `$\log_2$` of the child's weight
-    pub fn upsert_child(&mut self, child_index: usize, child_log_weight: f64) {
-        // Skip deleted elements
-        if is_deleted_weight(child_log_weight) {
-            return;
-        }
-
-        let target_range = compute_range_number(child_log_weight);
-
-        // Check if child exists in any range
-        let current_range = self.find_child_range(child_index);
-
-        match current_range {
-            Some(range_num) if range_num == target_range => {
-                // Child is in correct range, just update weight
-                if let Some(range) = self.ranges.get_mut(&range_num) {
-                    range.update_child_weight(child_index, child_log_weight);
-                    self.cached_root_total_log_weight = None;
-                }
-            }
-            Some(old_range) => {
-                // Child is in wrong range, move it
-                self.remove_child(old_range, child_index);
-                let range = self.get_or_create_range(target_range);
-                range.add_child(child_index, child_log_weight);
-            }
-            None => {
-                // Child doesn't exist, insert it
-                let range = self.get_or_create_range(target_range);
-                range.add_child(child_index, child_log_weight);
-            }
-        }
-    }
-
     /// Find which range contains a child, if any.
     ///
     /// # Arguments
@@ -189,12 +145,10 @@ impl Level {
     /// The range number containing the child, or None if not found
     #[must_use]
     pub fn find_child_range(&self, child_index: usize) -> Option<i32> {
-        for (&range_number, range) in &self.ranges {
-            if range.children().any(|(idx, _)| idx == child_index) {
-                return Some(range_number);
-            }
-        }
-        None
+        self.ranges
+            .iter()
+            .find(|(_, range)| range.contains_child(child_index))
+            .map(|(&range_number, _)| range_number)
     }
 
     /// Remove a child from its range.
@@ -682,21 +636,6 @@ mod tests {
 
         let optimized = Level::with_config(1, crate::core::OptimizationConfig::optimized());
         assert_eq!(optimized.min_degree(), 32);
-    }
-
-    #[test]
-    fn test_upsert_child_with_deleted_weight() {
-        use crate::core::DELETED_LOG_WEIGHT;
-
-        let mut level = Level::new(1);
-        level.insert_child(0, 1.0); // Add a regular child
-
-        // Upserting a deleted weight should be a no-op
-        level.upsert_child(1, DELETED_LOG_WEIGHT);
-
-        // Should still have only 1 child
-        assert_eq!(level.range_count(), 1);
-        assert_eq!(level.get_range(2).unwrap().degree(), 1);
     }
 
     #[test]
