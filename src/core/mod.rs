@@ -61,20 +61,34 @@ pub fn is_deleted_weight(log_weight: f64) -> bool {
     log_weight == DELETED_LOG_WEIGHT
 }
 
+/// The largest range number.
+///
+/// Range numbers are `i32`s, so the ranges at the two ends take in everything
+/// beyond them: this one holds every weight of `$2^{j-1}$` or more.
+pub const MAX_RANGE_NUMBER: i32 = i32::MAX;
+
+/// The smallest range number, which holds every positive weight below `$2^j$`.
+///
+/// One above `i32::MIN`, which is left free to stand for "no range".
+pub const MIN_RANGE_NUMBER: i32 = i32::MIN + 1;
+
 /// Compute the range number j for a given log-weight.
 ///
 /// Given $\log_2(w)$, returns j such that $w \in [2^{j-1}, 2^j)$.
-/// This is equivalent to $j = \lfloor\log_2(w)\rfloor + 1$.
+/// This is equivalent to $j = \lfloor\log_2(w)\rfloor + 1$, held within
+/// [`MIN_RANGE_NUMBER`] and [`MAX_RANGE_NUMBER`]: those two ranges take in
+/// every weight below and above them.
 ///
 /// # Arguments
 /// * `log_weight` - The $\log_2$ of the weight
 ///
 /// # Returns
-/// The range number j
+/// The range number j, for which [`weight_in_range`] holds
 ///
 /// # Panics
 ///
-/// Panics if `log_weight` is infinite (use `DELETED_LOG_WEIGHT` for deleted elements).
+/// Panics if `log_weight` is infinite or NaN (use `DELETED_LOG_WEIGHT` for
+/// deleted elements).
 #[inline]
 #[must_use]
 #[allow(clippy::missing_const_for_fn)] // floor() is not const
@@ -84,18 +98,21 @@ pub fn compute_range_number(log_weight: f64) -> i32 {
         "compute_range_number called with non-finite log_weight: {log_weight}",
     );
 
-    // Since f64 can only represent values up to ~2^1024, log_weight is
-    // always in the range roughly [-1074, 1024], well within i32 bounds.
+    // The log-weights of `f64` weights lie in roughly [-1074, 1024], but a
+    // log-weight may be any finite number. The conversion saturates, and so
+    // does the addition, which leaves the result within the range numbers.
     #[allow(clippy::cast_possible_truncation)]
     let floor_i32 = log_weight.floor() as i32;
 
-    floor_i32 + 1
+    floor_i32.saturating_add(1)
 }
 
 /// Check if a weight (given as $\log_2(w)$) belongs in range j.
 ///
 /// Range j covers the interval $[2^{j-1}, 2^j)$, which in log space
-/// is $[j-1, j)$.
+/// is $[j-1, j)$. The ranges at the two ends are open-ended:
+/// [`MAX_RANGE_NUMBER`] has no upper bound and [`MIN_RANGE_NUMBER`] no lower
+/// bound.
 ///
 /// # Arguments
 /// * `range_number` - The range number j
@@ -106,10 +123,39 @@ pub fn compute_range_number(log_weight: f64) -> i32 {
 #[inline]
 #[must_use]
 pub fn weight_in_range(range_number: i32, log_weight: f64) -> bool {
-    let j = range_number;
-    let lower = f64::from(j - 1);
-    let upper = f64::from(j);
-    log_weight >= lower && log_weight < upper
+    log_weight >= range_lower_log(range_number) && log_weight < range_upper_log(range_number)
+}
+
+/// The $\log_2$ of the smallest weight that belongs in range j: `j - 1`, or
+/// `NEG_INFINITY` for the open-ended [`MIN_RANGE_NUMBER`] (and anything below it).
+#[inline]
+#[must_use]
+pub fn range_lower_log(range_number: i32) -> f64 {
+    if range_number <= MIN_RANGE_NUMBER {
+        f64::NEG_INFINITY
+    } else {
+        f64::from(range_number) - 1.0
+    }
+}
+
+/// The $\log_2$ of the upper bound on the weights that belong in range j:
+/// `j`, or `INFINITY` for the open-ended [`MAX_RANGE_NUMBER`].
+#[inline]
+#[must_use]
+pub fn range_upper_log(range_number: i32) -> f64 {
+    if range_number == MAX_RANGE_NUMBER {
+        f64::INFINITY
+    } else {
+        f64::from(range_number)
+    }
+}
+
+/// Whether range j is one of the two open-ended ranges, whose weights may be
+/// any distance apart and from `$2^j$`.
+#[inline]
+#[must_use]
+pub const fn is_open_ended_range(range_number: i32) -> bool {
+    range_number <= MIN_RANGE_NUMBER || range_number == MAX_RANGE_NUMBER
 }
 
 /// Compute $\log_2(\sum 2^{\text{log\_weights}})$ using the log-sum-exp trick for numerical stability.
@@ -122,7 +168,8 @@ pub fn weight_in_range(range_number: i32, log_weight: f64) -> bool {
 ///
 /// # Returns
 /// The $\log_2$ of the sum of weights: `NEG_INFINITY` if empty or if every
-/// weight is zero, and `INFINITY` if any weight is infinite
+/// weight is zero, `INFINITY` if any weight is infinite, and NaN if any
+/// weight is NaN
 pub fn log_sum_exp<I: Iterator<Item = f64>>(log_weights: I) -> f64 {
     let log_weights: Vec<f64> = log_weights.collect();
     log_sum_exp_slice(&log_weights)
@@ -144,7 +191,12 @@ pub fn log_sum_exp_slice(log_weights: &[f64]) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max);
 
     // All weights zero, or some weight infinite: the sum is the maximum.
+    // `f64::max` ignores NaN, so look for one here; with a finite maximum
+    // the sum below is NaN of its own accord.
     if max_log.is_infinite() {
+        if log_weights.iter().any(|lw| lw.is_nan()) {
+            return f64::NAN;
+        }
         return max_log;
     }
 

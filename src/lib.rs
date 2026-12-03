@@ -17,7 +17,7 @@ pub mod core;
 mod python_bindings {
     use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError};
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyFloat, PySlice, PyString};
+    use pyo3::types::{PyFloat, PyMapping, PySlice, PyString, PyTuple};
     use rand::prelude::*;
     use rand_chacha::ChaCha8Rng;
 
@@ -130,7 +130,8 @@ mod python_bindings {
         fn map_index(&self, index: isize) -> PyResult<usize> {
             let len = self.weights.len();
             let idx = if index < 0 {
-                let positive = (-index) as usize;
+                // Not `-index`, which overflows for the most negative index.
+                let positive = index.unsigned_abs();
                 if positive > len {
                     return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
                         "index out of bounds",
@@ -332,9 +333,12 @@ mod python_bindings {
         }
 
         /// Return an iterator over all weights.
-        fn __iter__(&self) -> PyWeightIterator {
+        ///
+        /// Like a list's, the iterator reads the sampler as it goes, so it
+        /// sees changes made after it was created.
+        fn __iter__(slf: Bound<'_, Self>) -> PyWeightIterator {
             PyWeightIterator {
-                weights: self.weights.clone(),
+                list: Some(slf.unbind()),
                 index: 0,
             }
         }
@@ -553,12 +557,20 @@ mod python_bindings {
         /// # Arguments
         ///
         /// * `reverse` - If True, sort in descending order (default: False)
+        ///
+        /// Like `list.sort`, the sort is stable in either direction.
         #[pyo3(signature = (*, reverse=false))]
         pub fn sort(&mut self, reverse: bool) {
+            // Weights are never NaN, so they always compare.
+            let compare = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
             let mut weights = self.weights.clone();
-            weights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            // The sort is stable. Sorting by the reversed comparison, rather
+            // than reversing the sorted weights, keeps it so in reverse:
+            // equal weights (0.0 and -0.0) stay in their original order.
             if reverse {
-                weights.reverse();
+                weights.sort_by(|a, b| compare(b, a));
+            } else {
+                weights.sort_by(compare);
             }
             self.rebuild_from_weights(weights);
         }
@@ -803,7 +815,7 @@ mod python_bindings {
     ///
     /// # Arguments
     ///
-    /// * `initial_weights` - Initial list of positive weights
+    /// * `initial_weights` - Initial list of non-negative, finite weights, not all zero
     /// * `num_samples` - Number of samples to take (must be >= 100)
     /// * `assignments` - List of (`sample_index`, `weight_index`, `new_weight`) tuples
     /// * `seed` - Optional seed for reproducibility
@@ -844,6 +856,18 @@ mod python_bindings {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "at least one weight must be positive",
             ));
+        }
+        for &weight in &initial_weights {
+            if !weight.is_finite() {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "initial weight must be finite",
+                ));
+            }
+            if weight < 0.0 {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "initial weight must be non-negative",
+                ));
+            }
         }
 
         // Validate assignments
@@ -901,9 +925,13 @@ mod python_bindings {
     }
 
     /// Iterator over weights in a `SamplerList`.
+    ///
+    /// Reads the list by index as it goes, as a list iterator does.
     #[pyclass]
     pub struct PyWeightIterator {
-        weights: Vec<f64>,
+        /// The list being iterated over, until the iterator is exhausted.
+        list: Option<Py<SamplerList>>,
+        /// The index of the next weight to yield.
         index: usize,
     }
 
@@ -914,13 +942,21 @@ mod python_bindings {
             slf
         }
 
-        fn __next__(&mut self) -> Option<f64> {
-            if self.index >= self.weights.len() {
-                return None;
+        fn __next__(&mut self, py: Python<'_>) -> Option<f64> {
+            let weight = self
+                .list
+                .as_ref()?
+                .borrow(py)
+                .weights
+                .get(self.index)
+                .copied();
+            if weight.is_some() {
+                self.index += 1;
+            } else {
+                // Exhausted for good, even if the list grows again.
+                self.list = None;
             }
-            let weight = self.weights[self.index];
-            self.index += 1;
-            Some(weight)
+            weight
         }
     }
 
@@ -958,11 +994,18 @@ mod python_bindings {
     }
 
     impl SamplerDict {
-        /// Read the key-weight pairs of a Python dict, in its order.
-        fn collect_items(mapping: &Bound<'_, PyDict>) -> PyResult<Vec<(String, f64)>> {
+        /// Read the key-weight pairs of a Python mapping, in its order.
+        ///
+        /// Any mapping will do (a `dict`, another `SamplerDict`, a
+        /// `MappingProxyType`, ...), but nothing else.
+        fn collect_items(mapping: &Bound<'_, PyAny>) -> PyResult<Vec<(String, f64)>> {
+            let mapping = mapping
+                .cast::<PyMapping>()
+                .map_err(|_| PyTypeError::new_err("expected a mapping of keys to weights"))?;
             let items: Vec<(String, f64)> = mapping
+                .items()?
                 .iter()
-                .map(|(key, weight)| Ok((key.extract()?, weight.extract()?)))
+                .map(|item| item.extract())
                 .collect::<PyResult<_>>()?;
             for &(_, weight) in &items {
                 Self::validate_weight(weight)?;
@@ -1018,7 +1061,7 @@ mod python_bindings {
         ///
         /// # Arguments
         ///
-        /// * `weights` - Optional dictionary of key-weight pairs (can be empty or None)
+        /// * `weights` - Optional mapping of keys to weights (can be empty or None)
         /// * `seed` - Optional seed for the random number generator
         ///
         /// # Errors
@@ -1026,7 +1069,7 @@ mod python_bindings {
         /// Returns error if any weight is negative, infinite, or NaN.
         #[new]
         #[pyo3(signature = (weights=None, *, seed=None))]
-        pub fn new(weights: Option<&Bound<'_, PyDict>>, seed: Option<u64>) -> PyResult<Self> {
+        pub fn new(weights: Option<&Bound<'_, PyAny>>, seed: Option<u64>) -> PyResult<Self> {
             let rng = seed.map_or_else(ChaCha8Rng::from_entropy, ChaCha8Rng::seed_from_u64);
 
             // Keys take the dict's own order, so that the same dict and seed
@@ -1174,25 +1217,49 @@ mod python_bindings {
 
         /// Remove and return the weight for a key.
         ///
+        /// Like `dict.pop`, takes an optional second argument, which is
+        /// returned (whatever it is) if the key is not present.
+        ///
         /// # Errors
         ///
-        /// Returns `KeyError` if the key is not present.
-        fn pop(&mut self, key: &str) -> PyResult<f64> {
+        /// Returns `KeyError` if the key is not present and no default is
+        /// given.
+        #[pyo3(signature = (key, *default))]
+        fn pop(
+            &mut self,
+            py: Python<'_>,
+            key: &str,
+            default: &Bound<'_, PyTuple>,
+        ) -> PyResult<Py<PyAny>> {
+            if default.len() > 1 {
+                return Err(PyTypeError::new_err(format!(
+                    "pop expected at most 2 arguments, got {}",
+                    default.len() + 1
+                )));
+            }
+            if !self.key_to_index.contains_key(key) {
+                if let Ok(default) = default.get_item(0) {
+                    return Ok(default.unbind());
+                }
+            }
             let weight = self.__getitem__(key)?;
             self.__delitem__(key)?;
-            Ok(weight)
+            Ok(PyFloat::new(py, weight).into_any().unbind())
         }
 
-        /// Update the dictionary with key-weight pairs from another dict.
+        /// Update the dictionary with key-weight pairs from another mapping.
         ///
         /// # Errors
         ///
         /// Returns `ValueError` if any weight is invalid, in which case the
         /// dictionary is left unchanged.
-        fn update(&mut self, other: &Bound<'_, PyDict>) -> PyResult<()> {
-            // Read and validate everything before changing anything.
-            for (key, weight) in Self::collect_items(other)? {
-                self.set_weight(&key, weight);
+        fn update(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+            // Read and validate everything before changing anything, and
+            // before borrowing `slf` mutably: `other` may be this very dict.
+            let items = Self::collect_items(other)?;
+            let mut this = slf.borrow_mut();
+            for (key, weight) in items {
+                this.set_weight(&key, weight);
             }
             Ok(())
         }

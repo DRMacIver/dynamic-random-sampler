@@ -52,6 +52,15 @@ pub struct MutableTree {
     config: OptimizationConfig,
 }
 
+/// Check that a log-weight is one an element can have: a finite number, or
+/// the deleted sentinel.
+fn assert_valid_log_weight(log_weight: f64) {
+    assert!(
+        log_weight.is_finite() || is_deleted_weight(log_weight),
+        "log-weight must be finite, or NEG_INFINITY for a deleted element, got {log_weight}"
+    );
+}
+
 impl MutableTree {
     /// Create a new mutable tree from element weights using basic configuration.
     #[must_use]
@@ -68,6 +77,13 @@ impl MutableTree {
     }
 
     /// Create a new mutable tree with custom optimization configuration.
+    ///
+    /// Each log-weight is any finite number, or `NEG_INFINITY` for a deleted
+    /// element (one of weight zero).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a log-weight is NaN or positive infinity.
     #[must_use]
     pub fn with_config(log_weights: Vec<f64>, config: OptimizationConfig) -> Self {
         // Cache the range number for each element (use i32::MIN for deleted elements)
@@ -156,7 +172,13 @@ impl MutableTree {
     ///
     /// # Returns
     /// `true` if the update was successful, `false` if index is out of bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_log_weight` is NaN or positive infinity. The tree is
+    /// then left as it was.
     pub fn update(&mut self, index: usize, new_log_weight: f64) -> bool {
+        assert_valid_log_weight(new_log_weight);
         if index >= self.element_log_weights.len() {
             return false;
         }
@@ -207,10 +229,20 @@ impl MutableTree {
     /// Check if a weight change would require a parent change for the element.
     ///
     /// With tolerance b, changes smaller than `$b \cdot 2^{j-1}$` won't trigger parent changes.
+    ///
+    /// A deleted element is in no range, so giving it any weight is such a
+    /// change, as is deleting an element that has one. Returns `false` if
+    /// the index is out of bounds.
     #[must_use]
     pub fn would_require_parent_change(&self, index: usize, new_log_weight: f64) -> bool {
         if index >= self.element_ranges.len() {
             return false;
+        }
+        // Entering or leaving a range, or neither: the range numbers do not
+        // come into it, and a deleted element's is only a placeholder.
+        let deleted = self.is_deleted(index);
+        if deleted || is_deleted_weight(new_log_weight) {
+            return deleted != is_deleted_weight(new_log_weight);
         }
         let current_range = self.element_ranges[index];
         !self
@@ -288,8 +320,14 @@ impl MutableTree {
     ///
     /// # Returns
     /// The index of the newly inserted element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `log_weight` is NaN or positive infinity. The tree is then
+    /// left as it was.
     pub fn insert(&mut self, log_weight: f64) -> usize {
         let _guard = TimeoutGuard::new("insert");
+        assert_valid_log_weight(log_weight);
 
         let new_index = self.element_log_weights.len();
 
@@ -379,9 +417,10 @@ impl MutableTree {
         }
     }
 
-    /// Drop levels above the first that no longer contain any ranges.
+    /// Drop the topmost levels that no longer contain any ranges, leaving the
+    /// levels a fresh build of the same weights would have.
     fn trim_empty_levels(&mut self) {
-        while self.levels.len() > 1 && self.levels.last().is_some_and(Level::is_empty) {
+        while self.levels.last().is_some_and(Level::is_empty) {
             self.levels.pop();
         }
     }

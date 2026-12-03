@@ -259,7 +259,8 @@ impl Level {
         self.ranges
             .iter()
             .filter(|(_, r)| !r.is_empty() && r.degree() < min_degree)
-            .map(|(&j, _)| 2.0_f64.powi(j))
+            // Not `powi`, which gives zero where `2^j` is subnormal.
+            .map(|(&j, _)| f64::from(j).exp2())
             .sum()
     }
 
