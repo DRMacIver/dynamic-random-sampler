@@ -564,7 +564,7 @@ fn extreme_log_weights_sample_correctly() {
         // proportion: weights 1 : 2 : 4 far above and far below.
         for base in [3e9, 1e12, -3e9, -1e12] {
             let weights = vec![base, base + 1.0, base + 2.0, 0.0];
-            let mut tree = MutableTree::with_config(weights.clone(), config);
+            let mut tree = MutableTree::with_config(weights, config);
             if base > 0.0 {
                 // The element of weight 1 is negligible beside the others.
                 let counts = sample_counts(&tree, 1, 7000);
