@@ -68,41 +68,34 @@ The implementation follows the "First Algorithm" from Section 2 of the paper:
 3. **Level**: Collection of ranges at a given tree level. Ranges with ≥2 children
    propagate to the next level; ranges with 1 child become roots.
 
-4. **SamplerList**: Main structure containing:
+4. **MutableTree** (and the immutable **Tree**): Main structure containing:
    - Element log-weights array
    - Forest of trees (levels 1 to L, where L ≤ log* N + 1)
-   - Level tables storing root ranges at each level
+   - Root ranges at each level (the paper's level tables)
 
 ### Key Operations
 
-- **sample()**: Pick level table → pick root range → walk down using rejection method
+- **sample()**: Pick a root range in proportion to its weight (searching largest first) → walk down using rejection method
 - **update(index, new_weight)**: Update element, propagate range changes up tree
 
 ### Python Bindings (PyO3)
 
-Thin wrapper exposing:
-- `SamplerList(weights: list[float])` - constructor
-- `sample() -> int` - generate random index
-- `update(index: int, weight: float)` - update weight
-- `__len__() -> int` - number of elements
-- `weight(index: int) -> float` - get current weight
+`src/lib.rs` wraps `MutableTree` in two classes, re-exported (with type stubs)
+from `python/dynamic_random_sampler/`:
+- `SamplerList(weights=None, *, seed=None)` - list-like: `sample()`, indexing,
+  slicing, `append`, `extend`, `pop`, `insert`, `remove`, `sort`, ...
+- `SamplerDict(weights=None, *, seed=None)` - dict-like with string keys:
+  `sample()` returns a key
 
 ## Implementation Status
 
-**Current state**: Project infrastructure is set up. A placeholder Rust implementation exists
-with basic PyO3 bindings. The core algorithm from the paper is NOT yet implemented - the
-current `sample()` uses a simple linear scan instead of the O(log* N) tree-based algorithm.
+The first algorithm (Section 2) and the Section 4 tolerance factor and degree
+bound are implemented in `src/core/`. The Python bindings use the basic
+configuration (b = 0, d = 2). Known differences from the paper are listed in
+`docs/algorithm.md` under "Differences from the Paper".
 
-**Next steps** (tracked in beads, run `bd ready` to see available work):
-1. Implement Range data structure (Section 2)
-2. Implement Level data structure
-3. Implement tree building algorithm (Section 2.1)
-4. Implement O(log* N) sampling (Section 2.2)
-5. Implement weight updates (Section 2.3)
-6. Add comprehensive tests
-7. Optional: Add Section 4 optimizations for O(log* N) amortized updates
-
-**Reference**: The paper PDF is at `dynamic generation of random variates.pdf` in the project root.
+**Reference**: Matias, Vitter, Ni, "Dynamic Generation of Discrete Random
+Variates" (2003). The PDF is not checked in.
 
 ## Template Management
 

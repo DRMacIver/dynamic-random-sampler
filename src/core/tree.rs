@@ -10,14 +10,16 @@
 //! - A range with degree < d becomes a "root" and is stored in the level table `$T_\ell$`
 //! - A range with degree >= d has a parent in the next level
 //!
-//! The tree has height at most `$L \leq \log^* N + 1$`, where `$\log^*$` is the iterated logarithm.
+//! With d = 2 there are at most `$L \leq \log^* N + 1$` levels (Theorem 4),
+//! where `$\log^*$` is the iterated logarithm.
 //!
 //! # Section 4 Optimizations
 //!
-//! With Section 4 optimizations enabled (d >= 16, b > 0):
+//! With Section 4 optimizations enabled (b > 0 and a larger d):
 //! - The degree bound d determines root vs non-root classification
 //! - Tolerance factor b allows lazy updates without parent changes
-//! - This achieves O(log* N) amortized update time
+//! - This achieves O(log* N) amortized update time, and with d >= 16 at most
+//!   `$\log^* N - 1$` levels (Theorem 4')
 
 use crate::core::{log_sum_exp, Level, OptimizationConfig};
 
@@ -77,52 +79,12 @@ impl Tree {
     /// * `config` - The optimization configuration
     #[must_use]
     pub fn with_config(log_weights: Vec<f64>, config: OptimizationConfig) -> Self {
-        let mut tree = Self {
+        let levels = build_levels(&log_weights, config);
+        Self {
             element_log_weights: log_weights,
-            levels: Vec::new(),
+            levels,
             config,
-        };
-        let log_weights = &tree.element_log_weights;
-
-        if log_weights.is_empty() {
-            return tree;
         }
-
-        // Build level 1: insert elements into ranges
-        let mut level1 = Level::with_config(1, tree.config);
-        for (idx, &log_weight) in log_weights.iter().enumerate() {
-            level1.insert_child(idx, log_weight);
-        }
-        tree.levels.push(level1);
-
-        // Build higher levels: ranges with degree >= min_degree propagate up
-        loop {
-            let current_level_num = tree.levels.len();
-            let current_level = &tree.levels[current_level_num - 1];
-
-            // Collect non-root ranges (degree >= min_degree) that need parents
-            let non_roots: Vec<_> = current_level
-                .non_root_ranges()
-                .map(|(j, r)| (j, r.compute_total_log_weight()))
-                .collect();
-
-            if non_roots.is_empty() {
-                break;
-            }
-
-            // Create next level with same config
-            let mut next_level = Level::with_config(current_level_num + 1, tree.config);
-            for (range_number, range_log_weight) in non_roots {
-                // The range becomes a child in the next level
-                // Use the range_number as a unique identifier
-                #[allow(clippy::cast_sign_loss)]
-                let child_idx = range_number as usize;
-                next_level.insert_child(child_idx, range_log_weight);
-            }
-            tree.levels.push(next_level);
-        }
-
-        tree
     }
 
     /// Get the optimization configuration.
@@ -198,7 +160,7 @@ impl Tree {
     #[must_use]
     pub fn level_root_total(&self, level_number: usize) -> f64 {
         self.get_level(level_number)
-            .map_or(f64::NEG_INFINITY, Level::compute_root_total_log_weight)
+            .map_or(f64::NEG_INFINITY, Level::root_total_log_weight)
     }
 
     /// Get the number of root ranges at a given level.
@@ -228,6 +190,56 @@ impl Tree {
     pub fn levels(&self) -> impl Iterator<Item = &Level> {
         self.levels.iter()
     }
+}
+
+/// Build the levels of the forest (level 1 first) for the given elements.
+///
+/// Level 1 holds the elements in ranges according to their weights; each
+/// further level holds the non-root ranges of the level below, according to
+/// their total weights. There are no levels if there are no elements.
+pub(crate) fn build_levels(log_weights: &[f64], config: OptimizationConfig) -> Vec<Level> {
+    let mut levels = Vec::new();
+    if log_weights.is_empty() {
+        return levels;
+    }
+
+    let mut elements = Level::with_config(1, config);
+    for (idx, &log_weight) in log_weights.iter().enumerate() {
+        elements.insert_child(idx, log_weight);
+    }
+    levels.push(elements);
+
+    // Ranges with degree >= min_degree propagate up, until there are none.
+    loop {
+        let current_level = &levels[levels.len() - 1];
+        let mut next_level = Level::with_config(levels.len() + 1, config);
+        for (range_number, range) in current_level.non_root_ranges() {
+            next_level.insert_child(range_child_index(range_number), range.total_log_weight());
+        }
+        if next_level.is_empty() {
+            return levels;
+        }
+        levels.push(next_level);
+    }
+}
+
+/// The index under which a range is recorded as a child in the level above.
+///
+/// Range numbers can be negative, so the number is reinterpreted as unsigned;
+/// [`child_range_number`] recovers it.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_sign_loss)]
+pub(crate) const fn range_child_index(range_number: i32) -> usize {
+    range_number as u32 as usize
+}
+
+/// The range number recorded as the given child index by [`range_child_index`].
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_wrap)]
+pub(crate) const fn child_range_number(child_index: usize) -> i32 {
+    child_index as u32 as i32
 }
 
 #[cfg(test)]

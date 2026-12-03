@@ -107,7 +107,11 @@ def get_calver() -> str:
 
 
 def update_version(new_version: str) -> None:
-    """Update version in pyproject.toml and __init__.py."""
+    """Update version in pyproject.toml.
+
+    The package reads its ``__version__`` from the installed metadata, so
+    this is the only place the version is written.
+    """
     # Update pyproject.toml
     pyproject_path = Path(__file__).parent.parent / "pyproject.toml"
     content = pyproject_path.read_text()
@@ -129,20 +133,6 @@ def update_version(new_version: str) -> None:
         flags=re.MULTILINE,
     )
     pyproject_path.write_text(content)
-
-    # Update __init__.py if it exists
-    init_path = (
-        Path(__file__).parent.parent / "src" / "dynamic_random_sampler" / "__init__.py"
-    )
-    if init_path.exists():
-        init_content = init_path.read_text()
-        init_content = re.sub(
-            r'^__version__ = "[^"]+"',
-            f'__version__ = "{new_version}"',
-            init_content,
-            flags=re.MULTILINE,
-        )
-        init_path.write_text(init_content)
 
 
 def main() -> None:

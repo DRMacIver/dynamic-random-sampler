@@ -7,13 +7,22 @@
 //! Key parameters:
 //! - **Tolerance factor b (`$0 \leq b < 1$`)**: Allows "lazy updating" by expanding
 //!   the weight interval for range j from [2^(j-1), 2^j) to [(1-b)2^(j-1), (2+b)2^(j-1)).
-//!   This prevents cascading updates when weights change slightly.
+//!   A child is still inserted into the range whose unexpanded interval holds
+//!   its weight, so its weight must change by at least b * 2^(j-1) before it
+//!   has to move. This prevents cascading updates when weights change slightly.
 //!
 //! - **Degree bound d (`$d \geq 2$`)**: The minimum number of children required for a
-//!   range to be considered non-root. The paper recommends `$d \geq 16$` for optimal
-//!   amortized bounds, with `$d = 1/2 * ((2+b)/(1-b))^{2^{2c}}$` for integer `$c \geq 0$`.
+//!   range to be considered non-root. The paper takes
+//!   `$d = \frac{1}{2} \left(\frac{2+b}{1-b}\right)^2 2^c$` for an integer `$c \geq 0$`,
+//!   choosing b so that `$(2+b)/(1-b)$` is a power of 2.
 //!
-//! With b = 0.4 and d = 32, we get O(log* N) amortized update time.
+//! The amortized bound needs `$c > \lg((2/b + 1)(1 - b))$` (Lemma 9), and the
+//! improved bound on the number of levels, `$L \leq \log^* N - 1$`, needs
+//! `$d \geq 16$` (Theorem 4'). The paper's example, b = 0.4 and d = 32 (c = 2),
+//! satisfies both and gives O(log* N) amortized expected update time.
+//!
+//! The paper also notes that in practice b = 0 and d = 2 (no optimizations)
+//! are probably good enough; that is what [`OptimizationConfig::basic`] gives.
 
 /// Configuration for the Section 4 optimizations.
 ///
@@ -27,7 +36,8 @@ pub struct OptimizationConfig {
     /// - Standard interval for range j: [2^(j-1), 2^j)
     /// - With tolerance: `$[(1-b) \cdot 2^{j-1}, (2+b) \cdot 2^{j-1})$`
     ///
-    /// Higher values reduce update propagation but increase rejection rate during sampling.
+    /// Higher values reduce update propagation but increase rejection rate during sampling:
+    /// a child is accepted with probability at least `$(1-b)/(2+b)$`.
     /// Recommended: 0.4 (from paper).
     tolerance: f64,
 
@@ -36,7 +46,7 @@ pub struct OptimizationConfig {
     /// A range must have at least d children to have a parent in the next level.
     /// Ranges with fewer than d children become roots stored in the level table.
     ///
-    /// Recommended: 32 (from paper, with b = 0.4 and c = 1).
+    /// Recommended: 32 (from paper, with b = 0.4 and c = 2).
     min_degree: usize,
 }
 
@@ -88,7 +98,7 @@ impl OptimizationConfig {
     /// Create basic configuration without Section 4 optimizations.
     ///
     /// Uses b = 0 (no tolerance) and d = 2 (standard non-root definition).
-    /// This gives O(2^(log* N)) update time.
+    /// This gives O(2^(log* N)) expected update time (Theorem 3).
     #[must_use]
     pub const fn basic() -> Self {
         Self {
@@ -111,7 +121,7 @@ impl OptimizationConfig {
         self.min_degree
     }
 
-    /// Check if a degree qualifies as a root (has parent in next level).
+    /// Check if a degree qualifies as a root (has no parent in the next level).
     ///
     /// A range is a root if it has fewer than `min_degree` children.
     #[inline]
@@ -188,13 +198,16 @@ impl OptimizationConfig {
         }
     }
 
-    /// Compute the expected acceptance probability for rejection sampling.
+    /// Compute the minimum acceptance probability for rejection sampling.
     ///
-    /// With tolerance b, the acceptance probability is at least `$1/(2+b) \approx 0.42$` for b=0.4.
+    /// A child of range j weighs at least `$(1-b) \cdot 2^{j-1}$` and is accepted
+    /// with probability its weight over `$(2+b) \cdot 2^{j-1}$`, so the
+    /// acceptance probability is at least `$(1-b)/(2+b)$`: 1/2 with no
+    /// tolerance, 1/4 for b = 0.4.
     #[inline]
     #[must_use]
     pub fn min_acceptance_probability(&self) -> f64 {
-        1.0 / (2.0 + self.tolerance)
+        (1.0 - self.tolerance) / (2.0 + self.tolerance)
     }
 }
 
@@ -388,8 +401,8 @@ mod tests {
     #[test]
     fn test_min_acceptance_probability_optimized() {
         let config = OptimizationConfig::optimized();
-        // With b=0.4, acceptance probability is 1/2.4 ~= 0.417
-        let expected = 1.0 / 2.4;
+        // With b=0.4, acceptance probability is at least 0.6/2.4 = 0.25
+        let expected = 0.6 / 2.4;
         assert!((config.min_acceptance_probability() - expected).abs() < 1e-10);
     }
 }

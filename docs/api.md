@@ -18,12 +18,12 @@ Create a new sampler from an optional list of weights.
 
 **Parameters:**
 
-- `weights` - Optional list of positive weights. If `None` or empty, creates an empty sampler.
+- `weights` - Optional list of non-negative weights. If `None` or empty, creates an empty sampler. An element with weight 0 is in the list but is never sampled.
 - `seed` - Optional seed for the random number generator (keyword-only). If `None`, uses system entropy.
 
 **Raises:**
 
-- `ValueError` - If weights contains non-positive values
+- `ValueError` - If weights contains negative values
 - `ValueError` - If any weight is infinite or NaN
 
 **Example:**

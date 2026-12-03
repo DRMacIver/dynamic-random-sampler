@@ -18,13 +18,17 @@ Dynamic Random Sampler implements the data structure from ["Dynamic Generation o
 
 **Space complexity:** O(N)
 
+These are the bounds of the paper's algorithm. With the configuration the Python
+bindings use, changing a weight is O(2^(log* N)) rather than amortized O(log* N);
+see the [algorithm documentation](algorithm.md) for this and other differences.
+
 Where log* N is the [iterated logarithm](https://en.wikipedia.org/wiki/Iterated_logarithm) - the number of times you must apply log₂ to N before reaching ≤1. For all practical values of N (up to 2^65536), log* N ≤ 5, making operations effectively constant time.
 
 ## Key Features
 
 - **O(log* N) sampling** - Practically constant time for any realistic dataset size
 - **Dynamic weight updates** - Change weights without rebuilding the entire structure
-- **Stable indices** - Indices never shift; soft-delete via zero weight preserves index validity
+- **Soft deletion** - Setting a weight to zero excludes an element from sampling without shifting any indices
 - **Wide weight ranges** - Weights stored internally in log space for numerical stability (supports 10⁻³⁰⁰ to 10³⁰⁰)
 - **Reproducible sampling** - Seed the RNG for deterministic results
 - **Pythonic API** - `SamplerList` behaves like a list, `SamplerDict` behaves like a dict

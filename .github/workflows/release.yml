@@ -206,7 +206,7 @@ jobs:
 
       - name: Commit version update
         run: |
-          git add pyproject.toml uv.lock src/
+          git add pyproject.toml uv.lock
           git commit -m "Release ${{ needs.check-release.outputs.version }}"
 
       - name: Download all artifacts

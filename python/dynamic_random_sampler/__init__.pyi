@@ -5,7 +5,7 @@ implementing the algorithm from "Dynamic Generation of Discrete Random Variates"
 by Matias, Vitter, and Ni (1993/2003).
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import overload
 
 __version__: str
@@ -47,13 +47,14 @@ class SamplerList:
         """Create a new sampler from an optional list of weights.
 
         Args:
-            weights: Optional list of positive weights. If None or empty,
-                creates an empty sampler.
+            weights: Optional list of non-negative weights. If None or empty,
+                creates an empty sampler. An element with weight 0 is in
+                the list but is never sampled.
             seed: Optional seed for the random number generator (keyword-only).
                 If None, uses system entropy.
 
         Raises:
-            ValueError: If weights contains non-positive values.
+            ValueError: If weights contains negative values.
             ValueError: If any weight is infinite or NaN.
         """
         ...
@@ -93,11 +94,11 @@ class SamplerList:
         """
         ...
 
-    def extend(self, weights: list[float]) -> None:
+    def extend(self, weights: Iterable[float]) -> None:
         """Extend the sampler with multiple weights.
 
         Args:
-            weights: List of positive weight values.
+            weights: Iterable of positive weight values.
 
         Raises:
             ValueError: If any weight is non-positive, infinite, or NaN.
@@ -216,9 +217,9 @@ class SamplerList:
     @overload
     def __setitem__(self, index: int, weight: float) -> None: ...
     @overload
-    def __setitem__(self, index: slice, weights: list[float]) -> None: ...
+    def __setitem__(self, index: slice, weights: Iterable[float]) -> None: ...
     def __setitem__(
-        self, index: int | slice, weight: float | list[float]
+        self, index: int | slice, weight: float | Iterable[float]
     ) -> None:
         """Set the weight at the given index or slice.
 
@@ -260,6 +261,23 @@ class SamplerList:
 
     def __iter__(self) -> Iterator[float]:
         """Return an iterator over all weights."""
+        ...
+
+    def __repr__(self) -> str:
+        """Return a string representation, e.g. ``SamplerList([1.0, 2.0])``.
+
+        Evaluating it gives a sampler with the same weights.
+        """
+        ...
+
+    def _test_distribution(
+        self, num_samples: int = 10000, seed: int | None = None
+    ) -> _ChiSquaredResult:
+        """Run a chi-squared goodness-of-fit test (internal use only).
+
+        Samples ``num_samples`` times and compares the counts with the
+        weights. Indices expected fewer than five times are left out.
+        """
         ...
 
 
@@ -452,6 +470,44 @@ class SamplerDict:
 
     def __repr__(self) -> str:
         """Return a string representation."""
+        ...
+
+
+class _ChiSquaredResult:
+    """Result of a chi-squared goodness-of-fit test (internal use only)."""
+
+    @property
+    def chi_squared(self) -> float:
+        """The chi-squared statistic."""
+        ...
+
+    @property
+    def degrees_of_freedom(self) -> int:
+        """Degrees of freedom (number of indices tested, minus one)."""
+        ...
+
+    @property
+    def p_value(self) -> float:
+        """Probability of a statistic at least this large."""
+        ...
+
+    @property
+    def num_samples(self) -> int:
+        """Number of samples that fell on the indices tested."""
+        ...
+
+    @property
+    def excluded_count(self) -> int:
+        """Number of indices left out as expected too rarely to test."""
+        ...
+
+    @property
+    def unexpected_samples(self) -> int:
+        """Number of samples that fell on indices with weight zero."""
+        ...
+
+    def passes(self, alpha: float) -> bool:
+        """Returns True if the p-value is greater than alpha."""
         ...
 
 

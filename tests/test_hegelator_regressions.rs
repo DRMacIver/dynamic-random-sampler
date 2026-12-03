@@ -202,14 +202,14 @@ fn range_total_tracks_incremental_changes() {
         for i in 0..1000_u32 {
             range.update_child_weight(i as usize, f64::from((i + round) % 10) / 10.0);
         }
-        assert!((range.compute_total_log_weight() - exact(&range)).abs() < 1e-9);
+        assert!((range.total_log_weight() - exact(&range)).abs() < 1e-9);
     }
     for i in 0..999 {
         range.remove_child(i);
-        assert!((range.compute_total_log_weight() - exact(&range)).abs() < 1e-9);
+        assert!((range.total_log_weight() - exact(&range)).abs() < 1e-9);
     }
     range.remove_child(999);
-    assert!(is_negative_infinity(range.compute_total_log_weight()));
+    assert!(is_negative_infinity(range.total_log_weight()));
 }
 
 /// A range still totals children whose weights lie far outside its interval.
@@ -218,12 +218,33 @@ fn range_total_with_out_of_interval_children() {
     let mut range = Range::new(1);
     range.add_child(0, 0.5);
     range.add_child(1, 5000.0);
-    assert!((range.compute_total_log_weight() - 5000.0).abs() < 1e-9);
+    assert!((range.total_log_weight() - 5000.0).abs() < 1e-9);
     range.update_child_weight(1, -5000.0);
-    assert!((range.compute_total_log_weight() - 0.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 0.5).abs() < 1e-9);
     range.update_child_weight(1, 0.5);
-    assert!((range.compute_total_log_weight() - 1.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 1.5).abs() < 1e-9);
     range.update_child_weight(0, 6000.0);
     range.remove_child(0);
-    assert!((range.compute_total_log_weight() - 0.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 0.5).abs() < 1e-9);
+}
+
+/// Taking a much larger child's weight out of a range's total does not lose
+/// the smaller children: the running sum must not have absorbed them.
+#[test]
+fn range_total_after_large_child_shrinks() {
+    for big in [52.0, 53.0, 400.0] {
+        let mut range = Range::new(0);
+        range.add_child(0, big);
+        range.add_child(1, 0.0);
+        range.update_child_weight(0, 0.0);
+        let total = range.total_log_weight();
+        assert!((total - 1.0).abs() < 1e-9, "big child 2^{big}: {total}");
+
+        let mut range = Range::new(0);
+        range.add_child(0, 0.0);
+        range.add_child(1, big);
+        range.remove_child(1);
+        let total = range.total_log_weight();
+        assert!(total.abs() < 1e-9, "big child 2^{big}: {total}");
+    }
 }

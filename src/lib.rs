@@ -3,7 +3,9 @@
 //! This module implements the data structure from "Dynamic Generation of Discrete
 //! Random Variates" by Matias, Vitter, and Ni (1993/2003).
 //!
-//! The implementation will be completed inside the devcontainer.
+//! The data structure itself is in [`core`], which is pure Rust. With the
+//! `python` feature (on by default) this crate also provides the `PyO3`
+//! bindings for the `dynamic_random_sampler` Python package.
 
 // Enable coverage attribute when running with coverage_nightly cfg
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
@@ -67,9 +69,11 @@ mod python_bindings {
     /// Implements the data structure from "Dynamic Generation of Discrete Random Variates"
     /// by Matias, Vitter, and Ni (1993/2003).
     ///
-    /// Uses stable indices - indices never shift. Elements can only be added
-    /// at the end (append) or removed from the end (pop). Setting weight to 0
-    /// excludes an element from sampling but keeps its index valid.
+    /// Appending, popping from the end and changing a weight are incremental.
+    /// Operations that shift the indices of other elements (inserting or
+    /// deleting anywhere else, reversing, sorting) rebuild the sampler, taking
+    /// linear time. Setting a weight to 0 excludes an element from sampling
+    /// but keeps it in the list.
     #[pyclass]
     pub struct SamplerList {
         /// The mutable tree data structure. It may hold more elements than
@@ -90,7 +94,7 @@ mod python_bindings {
             self.tree.update(idx, to_log_weight(weight));
         }
 
-        /// Validate a weight value for construction/append (must be positive).
+        /// Validate a weight value for append/insert (must be positive).
         fn validate_positive_weight(weight: f64) -> PyResult<()> {
             if weight <= 0.0 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -105,7 +109,8 @@ mod python_bindings {
             Ok(())
         }
 
-        /// Validate a weight value for update (can be zero for soft exclusion).
+        /// Validate a weight value for construction/update (can be zero for
+        /// soft exclusion).
         fn validate_nonnegative_weight(weight: f64) -> PyResult<()> {
             if weight < 0.0 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -239,23 +244,26 @@ mod python_bindings {
     impl SamplerList {
         /// Create a new sampler from a list of weights.
         ///
-        /// Weights must be positive (or empty to start with an empty sampler).
+        /// Weights must be non-negative. A weight of 0 gives an element that
+        /// is in the list but never sampled, as setting its weight to 0
+        /// later would, so that a sampler can always be rebuilt from its own
+        /// weights.
         ///
         /// # Arguments
         ///
-        /// * `weights` - List of positive weights (can be empty)
+        /// * `weights` - List of non-negative weights (can be empty)
         /// * `seed` - Optional seed for the random number generator. If None, uses entropy
         ///
         /// # Errors
         ///
-        /// Returns error if weights contains non-positive values.
+        /// Returns error if weights contains negative, infinite or NaN values.
         #[new]
         #[pyo3(signature = (weights=None, *, seed=None))]
         #[allow(clippy::needless_pass_by_value)]
         pub fn new(weights: Option<Vec<f64>>, seed: Option<u64>) -> PyResult<Self> {
             let weights = weights.unwrap_or_default();
             for &w in &weights {
-                Self::validate_positive_weight(w)?;
+                Self::validate_nonnegative_weight(w)?;
             }
             let tree = MutableTree::new(weights.iter().copied().map(to_log_weight).collect());
             let rng = seed.map_or_else(ChaCha8Rng::from_entropy, ChaCha8Rng::seed_from_u64);
@@ -451,6 +459,20 @@ mod python_bindings {
         /// * `seed` - New seed value for the RNG
         pub fn seed(&mut self, seed: u64) {
             self.rng = ChaCha8Rng::seed_from_u64(seed);
+        }
+
+        /// Return a string representation.
+        ///
+        /// Weights are written as Python writes them, so that the result is
+        /// a Python expression that evaluates to a sampler with the same
+        /// weights.
+        fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+            let weights = self
+                .weights
+                .iter()
+                .map(|&weight| Ok(PyFloat::new(py, weight).repr()?.to_string()))
+                .collect::<PyResult<Vec<String>>>()?;
+            Ok(format!("SamplerList([{}])", weights.join(", ")))
         }
 
         // =====================================================================
@@ -910,17 +932,16 @@ mod python_bindings {
 
     /// A dictionary-like type with weighted random sampling.
     ///
-    /// Keys are arbitrary hashable Python objects (stored as String for simplicity).
-    /// Values are non-negative floats representing weights.
+    /// Keys are strings. Values are non-negative floats representing weights.
     ///
     /// The `sample()` method returns a random key with probability proportional
     /// to its weight.
     ///
     /// # Implementation
     ///
-    /// Uses a `Vec<K>` for keys, `HashMap<K, usize>` for key->index lookup,
-    /// and `SamplerList` for weights. Deletion uses swap-remove to maintain
-    /// O(log* N) sampling performance.
+    /// Uses a `Vec` of keys, a `HashMap` from key to index, and a
+    /// `MutableTree` of the weights at those indices. Deleting a key moves
+    /// the last key into its place (swap-remove), so no index is left unused.
     #[pyclass]
     pub struct SamplerDict {
         /// Keys stored in order (with swap-remove on delete)

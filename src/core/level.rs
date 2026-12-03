@@ -15,7 +15,7 @@
 //! - **Basic (b=0, d=2)**: Root ranges have degree 1, non-roots have degree >= 2
 //! - **Optimized (b=0.4, d=32)**: Root ranges have degree < 32, non-roots have degree >= 32
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
     compute_range_number, is_deleted_weight, log_sum_exp, OptimizationConfig, Range,
@@ -41,8 +41,10 @@ pub struct Level {
     /// A range `$R_j^{(\ell)}$` is stored at key j. Ordered, so that iterating
     /// over the ranges (and so sampling with a seeded generator) is deterministic.
     ranges: BTreeMap<i32, Range>,
-    /// Cache of total weight of all root ranges
-    cached_root_total_log_weight: Option<f64>,
+    /// The range numbers of the root ranges: the paper's level table
+    /// `$T_\ell$`. Kept in order so that sampling can search the roots from
+    /// the largest down.
+    roots: BTreeSet<i32>,
     /// Optimization configuration (tolerance and degree bound)
     config: OptimizationConfig,
 }
@@ -68,7 +70,7 @@ impl Level {
         Self {
             level_number,
             ranges: BTreeMap::new(),
-            cached_root_total_log_weight: None,
+            roots: BTreeSet::new(),
             config,
         }
     }
@@ -103,22 +105,6 @@ impl Level {
         self.ranges.get(&range_number)
     }
 
-    /// Get a mutable reference to a range by its range number.
-    pub fn get_range_mut(&mut self, range_number: i32) -> Option<&mut Range> {
-        self.cached_root_total_log_weight = None;
-        self.ranges.get_mut(&range_number)
-    }
-
-    /// Get or create a range with the given range number.
-    ///
-    /// If the range doesn't exist, creates an empty one.
-    pub fn get_or_create_range(&mut self, range_number: i32) -> &mut Range {
-        self.cached_root_total_log_weight = None;
-        self.ranges
-            .entry(range_number)
-            .or_insert_with(|| Range::new(range_number))
-    }
-
     /// Insert a child into the appropriate range based on its log-weight.
     ///
     /// Automatically determines the range number from the log-weight.
@@ -133,8 +119,36 @@ impl Level {
             return;
         }
         let range_number = compute_range_number(child_log_weight);
-        let range = self.get_or_create_range(range_number);
+        let range = self
+            .ranges
+            .entry(range_number)
+            .or_insert_with(|| Range::new(range_number));
         range.add_child(child_index, child_log_weight);
+        // A range is a root from its first child until its `min_degree`th.
+        let degree = range.degree();
+        if degree == 1 {
+            self.roots.insert(range_number);
+        } else if degree == self.config.min_degree() {
+            self.roots.remove(&range_number);
+        }
+    }
+
+    /// Change the weight of a child, leaving it in the range it is in.
+    ///
+    /// The caller is responsible for the new weight being one the range
+    /// tolerates.
+    ///
+    /// # Returns
+    /// The child's old log-weight, or None if it is not in that range
+    pub fn update_child_weight(
+        &mut self,
+        range_number: i32,
+        child_index: usize,
+        new_log_weight: f64,
+    ) -> Option<f64> {
+        self.ranges
+            .get_mut(&range_number)?
+            .update_child_weight(child_index, new_log_weight)
     }
 
     /// Find which range contains a child, if any.
@@ -161,17 +175,18 @@ impl Level {
     /// # Returns
     /// The removed child's log-weight, or None if not found
     pub fn remove_child(&mut self, range_number: i32, child_index: usize) -> Option<f64> {
-        self.cached_root_total_log_weight = None;
-        if let Some(range) = self.ranges.get_mut(&range_number) {
-            let result = range.remove_child(child_index);
+        let range = self.ranges.get_mut(&range_number)?;
+        let result = range.remove_child(child_index)?;
+        let degree = range.degree();
+        if degree == 0 {
             // Remove empty ranges
-            if range.is_empty() {
-                self.ranges.remove(&range_number);
-            }
-            result
-        } else {
-            None
+            self.ranges.remove(&range_number);
+            self.roots.remove(&range_number);
+        } else if degree + 1 == self.config.min_degree() {
+            // One child fewer than the degree bound: it has become a root
+            self.roots.insert(range_number);
         }
+        Some(result)
     }
 
     /// Check if a range exists and is a root range (degree < `min_degree`).
@@ -191,10 +206,7 @@ impl Level {
     /// With basic config (d=2), this means degree == 1.
     /// With optimized config (d=32), this means degree < 32.
     pub fn root_ranges(&self) -> impl Iterator<Item = (i32, &Range)> + '_ {
-        self.ranges
-            .iter()
-            .filter(|(_, r)| !r.is_empty() && self.config.is_root_degree(r.degree()))
-            .map(|(&n, r)| (n, r))
+        self.roots.iter().map(|&n| (n, &self.ranges[&n]))
     }
 
     /// Get all non-root ranges at this level.
@@ -212,10 +224,7 @@ impl Level {
     /// Get the number of root ranges.
     #[must_use]
     pub fn root_count(&self) -> usize {
-        self.ranges
-            .values()
-            .filter(|r| !r.is_empty() && self.config.is_root_degree(r.degree()))
-            .count()
+        self.roots.len()
     }
 
     /// Get the number of non-root ranges (ranges with degree >= `min_degree`).
@@ -229,35 +238,10 @@ impl Level {
 
     /// Compute the total log-weight of all root ranges (weight of `$T_\ell$`).
     ///
-    /// This is used in Step 1 of the sampling algorithm.
     /// Root ranges are those with degree < `min_degree`.
     #[must_use]
-    pub fn root_total_log_weight(&mut self) -> f64 {
-        if let Some(cached) = self.cached_root_total_log_weight {
-            return cached;
-        }
-
-        let min_degree = self.config.min_degree();
-        let total = log_sum_exp(
-            self.ranges
-                .values_mut()
-                .filter(|r| !r.is_empty() && r.degree() < min_degree)
-                .map(Range::total_log_weight),
-        );
-        self.cached_root_total_log_weight = Some(total);
-        total
-    }
-
-    /// Compute the total log-weight of all root ranges (immutable version).
-    #[must_use]
-    pub fn compute_root_total_log_weight(&self) -> f64 {
-        let min_degree = self.config.min_degree();
-        log_sum_exp(
-            self.ranges
-                .values()
-                .filter(|r| !r.is_empty() && r.degree() < min_degree)
-                .map(Range::compute_total_log_weight),
-        )
+    pub fn root_total_log_weight(&self) -> f64 {
+        log_sum_exp(self.root_ranges().map(|(_, r)| r.total_log_weight()))
     }
 
     /// Iterate over all ranges at this level.
@@ -284,12 +268,19 @@ impl Level {
     /// Returns None if there are no root ranges.
     #[must_use]
     pub fn largest_root_range_number(&self) -> Option<i32> {
-        let min_degree = self.config.min_degree();
-        self.ranges
-            .iter()
-            .filter(|(_, r)| !r.is_empty() && r.degree() < min_degree)
-            .map(|(&j, _)| j)
-            .max()
+        self.roots.last().copied()
+    }
+
+    /// Get the largest range number among root ranges that is at most `bound`.
+    #[must_use]
+    pub fn largest_root_at_most(&self, bound: i32) -> Option<i32> {
+        self.roots.range(..=bound).next_back().copied()
+    }
+
+    /// Get the largest range number among root ranges that is below `bound`.
+    #[must_use]
+    pub fn largest_root_below(&self, bound: i32) -> Option<i32> {
+        self.roots.range(..bound).next_back().copied()
     }
 
     /// Get the minimum degree bound for this level.
@@ -333,18 +324,43 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn test_get_or_create_range() {
+    fn test_update_child_weight() {
         let mut level = Level::new(1);
+        level.insert_child(0, 1.0);
 
-        // Create a new range
-        let range = level.get_or_create_range(2);
-        assert_eq!(range.range_number(), 2);
-        assert!(range.is_empty());
+        assert_eq!(level.update_child_weight(2, 0, 1.5), Some(1.0));
+        assert_eq!(level.get_range(2).unwrap().get_child(0), Some(1.5));
 
-        // Get the same range
-        level.get_or_create_range(2).add_child(0, 1.0);
-        let range = level.get_range(2).unwrap();
-        assert_eq!(range.degree(), 1);
+        // Neither a missing range nor a missing child is updated
+        assert_eq!(level.update_child_weight(3, 0, 2.5), None);
+        assert_eq!(level.update_child_weight(2, 1, 1.5), None);
+    }
+
+    #[test]
+    fn test_roots_follow_degree_changes() {
+        let mut level = Level::new(1);
+        level.insert_child(0, 1.0); // range 2
+        level.insert_child(1, 3.5); // range 4
+        level.insert_child(2, 5.5); // range 6
+        assert_eq!(level.largest_root_range_number(), Some(6));
+        assert_eq!(level.largest_root_at_most(6), Some(6));
+        assert_eq!(level.largest_root_below(6), Some(4));
+        assert_eq!(level.largest_root_at_most(3), Some(2));
+        assert_eq!(level.largest_root_below(2), None);
+
+        // A second child makes range 4 non-root
+        level.insert_child(3, 3.2);
+        assert_eq!(level.largest_root_below(6), Some(2));
+        assert_eq!(level.root_count(), 2);
+
+        // Removing it again makes range 4 a root
+        level.remove_child(4, 3);
+        assert_eq!(level.largest_root_below(6), Some(4));
+
+        // Emptying a range removes it from the roots
+        level.remove_child(6, 2);
+        assert_eq!(level.largest_root_range_number(), Some(4));
+        assert_eq!(level.remove_child(6, 2), None);
     }
 
     #[test]
@@ -479,7 +495,7 @@ mod tests {
 
     #[test]
     fn test_root_total_log_weight_empty() {
-        let mut level = Level::new(1);
+        let level = Level::new(1);
         let total = level.root_total_log_weight();
         assert!(total.is_infinite() && total < 0.0);
     }
