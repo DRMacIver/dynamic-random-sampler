@@ -548,3 +548,13 @@ def test_pop_and_append_cycle() -> None:
 
     # Verify remaining
     assert list(sampler) == [1.0, 2.0]
+
+
+def test_repr_is_a_python_expression() -> None:
+    """repr() gives an expression that rebuilds the sampler's weights."""
+    from dynamic_random_sampler import SamplerList
+
+    sampler = SamplerList([1.0, 2.5, 1e300])
+    sampler[0] = 0
+    assert repr(sampler) == "SamplerList([0.0, 2.5, 1e+300])"
+    assert repr(SamplerList()) == "SamplerList([])"

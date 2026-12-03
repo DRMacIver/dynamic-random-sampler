@@ -18,6 +18,10 @@ achieves:
 - **Sampling**: $O(\log^* N)$ expected time
 - **Updates**: $O(\log^* N)$ amortized expected time
 
+These are the paper's bounds. This implementation differs from the paper in how
+it chooses which tree to sample from, which adds a term depending on how widely
+the weights are spread; see [Differences from the Paper](#differences-from-the-paper).
+
 where $\log^* N$ is the iterated logarithm - the number of times you must apply $\log_2$
 to $N$ before reaching $\leq 1$. For all practical values of $N$ (up to $2^{65536}$),
 $\log^* N \leq 5$.
@@ -47,16 +51,19 @@ $j = \lfloor \log_2(w) \rfloor + 1$, i.e., $\log_2(w) \in [j-1, j)$.
 
 ### Degrees and Tree Structure
 
-Each range has a **degree** = number of elements it contains.
+Each range has a **degree** = number of children it contains.
 
-- **Root ranges**: degree = 1 (single element)
-- **Non-root ranges**: degree >= 2 (multiple elements)
+- **Root ranges**: degree = 1 (a single child)
+- **Non-root ranges**: degree >= 2 (multiple children)
+
+(Section 4 of the paper generalizes this to a degree bound $d$: roots are the
+ranges with degree less than $d$. See below.)
 
 Non-root ranges at level $\ell$ become "elements" at level $\ell+1$, where their
-"weight" is the total weight of all children. This creates a tree structure:
+"weight" is the total weight of all children. This creates a forest of trees:
 
 ```
-Level 3:  [Root ranges with single children from level 2]
+Level 3:  [Ranges containing ranges from level 2]
           |
 Level 2:  [Ranges containing ranges from level 1]
           |
@@ -65,9 +72,16 @@ Level 1:  [Ranges containing actual elements]
 Level 0:  [Actual elements with their weights]
 ```
 
-The tree height is bounded by $O(\log^* N)$ because:
-- At each level, only non-root ranges (degree >= 2) propagate up
-- Each propagation roughly halves the number of entities
+A root range may be at any level: it is the top of one tree of the forest.
+
+The number of levels is at most $\log^* N + 1$ (Theorem 4 of the paper). The
+reason is that a range with many children must have very many descendants: a
+range $R_j$ with $m$ children has total weight in $[m 2^{j-1}, m 2^j)$, so it
+lands in a range numbered about $j + \lg m$ one level up (Lemma 1). For a range
+one level up to have $m$ children, those children must therefore have widely
+differing degrees, the largest at least $2^{m-1} + 1$ (Lemma 2). Going down the
+tree the degrees grow as a tower of exponentials, which runs out of elements
+after $\log^* N$ levels.
 
 ### Level Tables
 
@@ -79,23 +93,22 @@ its root ranges.
 
 The sampling algorithm has three steps:
 
-### Step 1: Select a Level
+### Steps 1 and 2: Select a Root Range
 
-Select level $\ell$ with probability proportional to the total weight of its
-level table $T_\ell$:
+The paper first selects level $\ell$ with probability proportional to the total
+weight of its level table $T_\ell$:
 
 $$P(\text{level } \ell) = \frac{\text{weight}(T_\ell)}{\sum_i \text{weight}(T_i)}$$
 
-We use the **Gumbel-max trick** for this selection:
-1. For each level $\ell$, compute $\log(\text{weight}(T_\ell)) + G_\ell$ where $G_\ell \sim \text{Gumbel}(0,1)$
-2. Return the level with maximum perturbed value
+and then selects a root range $R_j$ from $T_\ell$ with probability proportional
+to its total weight. Together these select one root range, out of all the root
+ranges at every level, with probability proportional to its weight, and that is
+how this implementation does it, in a single pass using the **Gumbel-max trick**:
+
+1. For each root range $R$, compute $\ln(\text{weight}(R)) + G_R$ where $G_R \sim \text{Gumbel}(0,1)$
+2. Return the root range with maximum perturbed value
 
 The Gumbel-max trick works in log space, avoiding overflow issues.
-
-### Step 2: Select a Root Range
-
-From the chosen level table $T_\ell$, select a root range $R_j$ proportional to
-its total weight. Again we use the Gumbel-max trick for this selection.
 
 ### Step 3: Walk Down the Tree
 
@@ -117,8 +130,13 @@ Within range $R_j$, all children have weights in $[2^{j-1}, 2^j)$, so:
 
 $$\text{accept probability} = \frac{w_{\text{child}}}{2^j} \geq \frac{2^{j-1}}{2^j} = \frac{1}{2}$$
 
-This guarantees expected 2 trials per rejection step. Combined with the
-$O(\log^* N)$ tree height, total sampling time is $O(\log^* N)$.
+This guarantees an expected 2 trials per rejection step. Combined with the
+$O(\log^* N)$ tree height, step 3 takes $O(\log^* N)$ expected time.
+
+With a tolerance factor $b$ (Section 4, below), children of $R_j$ have weights in
+$[(1-b) 2^{j-1}, (2+b) 2^{j-1})$. A child can then weigh more than $2^j$, so the
+acceptance probability is instead $\frac{w_{\text{child}}}{(2+b) 2^{j-1}}$, which
+is at least $\frac{1-b}{2+b}$.
 
 ## Update Algorithm
 
@@ -137,8 +155,10 @@ When element $i$'s weight changes from $w$ to $w'$:
 
 ### Section 4 Optimizations
 
-The basic update can have $O(\log N)$ worst-case time. Section 4 optimizations
-achieve $O(\log^* N)$ amortized expected time:
+The basic update affects up to $2^\ell$ ranges at level $\ell$, since each range
+that changes can cause two changes one level up, so it takes $O(2^{\log^* N})$
+expected time (Theorem 3). The Section 4 optimizations achieve $O(\log^* N)$
+amortized expected time:
 
 #### Tolerance Factor $b$
 
@@ -147,8 +167,9 @@ allow a tolerance. Range $R_j$ accepts weights in:
 
 $$[(1-b) \cdot 2^{j-1}, (2+b) \cdot 2^{j-1})$$
 
-An element only changes ranges when its weight moves outside this expanded
-interval, requiring a change of at least $b \cdot 2^{j-1}$.
+An element is still inserted into the range whose unexpanded interval
+$[2^{j-1}, 2^j)$ holds its weight. It only changes ranges when its weight moves
+outside the expanded interval, requiring a change of at least $b \cdot 2^{j-1}$.
 
 With $b = 0.4$:
 - Range $R_j$ normally covers $[2^{j-1}, 2^j)$
@@ -156,10 +177,18 @@ With $b = 0.4$:
 
 #### Degree Bound $d$
 
-Ranges need at least $d$ children to be non-root. This bounds tree structure
-changes and ensures amortized efficiency.
+Ranges need at least $d$ children to be non-root. The paper takes
 
-Default values: $b = 0.4$, $d = 32$.
+$$d = \frac{1}{2} \left(\frac{2+b}{1-b}\right)^2 2^c$$
+
+for an integer $c \geq 0$, with $b$ chosen so that $\frac{2+b}{1-b}$ is a power
+of 2. The amortized bound holds when $c > \lg((\frac{2}{b} + 1)(1 - b))$
+(Lemma 9). The paper's example is $b = 0.4$ and $d = 32$ (that is, $c = 2$),
+which `OptimizationConfig::optimized()` provides. With $d \geq 16$ the number of
+levels is at most $\log^* N - 1$ (Theorem 4').
+
+The paper remarks that in practice $b = 0$ and $d = 2$ are probably good enough.
+That is `OptimizationConfig::basic()`, and it is what the Python bindings use.
 
 ## Insert and Delete Operations
 
@@ -167,7 +196,8 @@ Default values: $b = 0.4$, $d = 32$.
 
 1. Append new element to the element array
 2. Insert into appropriate range at level 1
-3. If range transitions from root to non-root, propagate insertion up
+3. Bring the entry for that range in the level above up to date, and so on
+   upward: the range's weight has changed, and it may have become non-root
 
 ### Delete (Soft Delete)
 
@@ -175,7 +205,8 @@ Elements are soft-deleted by setting weight to 0 ($\log_2(w) = -\infty$):
 
 1. Mark element as deleted (weight = NEG_INFINITY)
 2. Remove from its range at level 1
-3. If range becomes root or empty, propagate deletion up
+3. Bring the entry for that range in the level above up to date, and so on
+   upward: the range's weight has changed, and it may have become a root or empty
 
 Soft deletion preserves index stability - existing indices remain valid.
 
@@ -202,21 +233,44 @@ Advantage: Works entirely in log space without normalizing weights.
 
 - Weights stored as $\log_2(w)$ in `f64`
 - Deleted elements use `NEG_INFINITY` as sentinel
-- Very small weights (probability < $2^{-1074}$) are effectively zero
 - Range numbers are `i32` to support negative ranges (weights < 1)
 
 ## Complexity Summary
 
+These are the paper's bounds:
+
 | Operation | Time Complexity |
 |-----------|-----------------|
-| Construction | $O(N)$ |
+| Construction | $O(N)$ expected |
 | Sample | $O(\log^* N)$ expected |
-| Update (basic) | $O(\log N)$ worst case |
+| Update (basic) | $O(2^{\log^* N})$ expected |
 | Update (Section 4) | $O(\log^* N)$ amortized expected |
-| Insert | $O(\log^* N)$ amortized expected |
-| Delete | $O(\log^* N)$ amortized expected |
 
 Space complexity: $O(N)$
+
+## Differences from the Paper
+
+- **Selecting a root range** (steps 1 and 2 of sampling). The paper searches the
+  levels in order, then the root ranges of the chosen level from the largest
+  down, which takes $O(\log^* N)$ expected time because the weights of
+  successive root ranges fall geometrically. This implementation instead looks
+  at every root range of every level on each sample. There is at most one root
+  range per level for each distinct binary exponent among the weights at that
+  level, so this is a handful of ranges unless the weights are spread over a
+  very wide range of magnitudes, and never more than about 2100 per level for
+  `f64` weights.
+
+- **Finding a range's entry in the level above** during an update is done by
+  searching the ranges of that level, rather than by following a stored pointer.
+  The same bound on the number of ranges applies.
+
+- **Inserting and deleting elements.** The paper keeps $N$ fixed. Here, an
+  element is deleted by setting its weight to zero, which removes it from its
+  range but keeps its index, and elements can be appended.
+
+- **Weights are stored as logarithms**, where the paper assumes exact arithmetic
+  on the weights themselves. Sums of weights are therefore subject to
+  floating-point rounding.
 
 ## Optimizations Implemented
 
@@ -243,10 +297,12 @@ for selecting levels and root ranges. This:
 - Works in log space (no overflow)
 - Is numerically stable for extreme weight ranges
 
-### 3. Weight Caching
+### 3. Incremental Range Totals
 
-Range total weights are cached and invalidated on modification, avoiding
-redundant log-sum-exp computations.
+Each range keeps a running sum of its children's weights, relative to the top
+of its interval, so that reading the total and changing one child both take
+constant time. The sum is recomputed from scratch after as many changes as the
+range has children, to stop rounding errors accumulating.
 
 ### 4. Lazy Propagation (Section 4)
 
@@ -255,7 +311,8 @@ tree, reducing amortized update cost.
 
 ## Benchmark Results
 
-After optimization (measured on development machine):
+Historical measurements of the effect of optimization 1 (on a development
+machine; run `just bench` for current figures):
 
 | Benchmark | Before | After | Improvement |
 |-----------|--------|-------|-------------|

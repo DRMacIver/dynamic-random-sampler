@@ -49,7 +49,9 @@ def test_likelihood_statistical_test(
     5. Runs the likelihood-based statistical test
     6. Fails if p-value < 1e-6
     """
-    from dynamic_random_sampler import _likelihood_test
+    from dynamic_random_sampler import (
+        _likelihood_test,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # Generate assignments
     max_weight_index = 10 * len(initial_weights)
@@ -117,7 +119,9 @@ def test_likelihood_statistical_test(
 @settings(max_examples=50, deadline=None)
 def test_likelihood_no_assignments(weights: list[float], seed: int) -> None:
     """Test likelihood with no dynamic updates (baseline correctness)."""
-    from dynamic_random_sampler import _likelihood_test
+    from dynamic_random_sampler import (
+        _likelihood_test,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # With no assignments, this is a simpler test
     result = _likelihood_test(weights, num_samples=1000, assignments=[], seed=seed)
@@ -138,7 +142,9 @@ def test_likelihood_no_assignments(weights: list[float], seed: int) -> None:
 @settings(max_examples=20, deadline=None)
 def test_likelihood_with_weight_growth(seed: int) -> None:
     """Test that weights can grow beyond initial array size."""
-    from dynamic_random_sampler import _likelihood_test
+    from dynamic_random_sampler import (
+        _likelihood_test,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # Start with just 2 weights
     initial_weights = [1.0, 1.0]
@@ -163,7 +169,9 @@ def test_likelihood_with_weight_growth(seed: int) -> None:
 
 def test_likelihood_test_validation() -> None:
     """Test that the likelihood test validates its inputs correctly."""
-    from dynamic_random_sampler import _likelihood_test
+    from dynamic_random_sampler import (
+        _likelihood_test,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # Test num_samples < 100
     with pytest.raises(ValueError, match="num_samples must be at least 100"):
@@ -188,7 +196,9 @@ def test_likelihood_test_validation() -> None:
 
 def test_likelihood_result_passes_method() -> None:
     """Test the passes() method of the result."""
-    from dynamic_random_sampler import _likelihood_test
+    from dynamic_random_sampler import (
+        _likelihood_test,  # pyright: ignore[reportPrivateUsage]
+    )
 
     result = _likelihood_test([1.0, 2.0, 3.0], num_samples=100, assignments=[], seed=42)
 

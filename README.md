@@ -37,8 +37,10 @@ just build    # Build the Rust extension
 
 ### SamplerList (list-like interface)
 
-A list of weights with $O(\log^* N)$ weighted random sampling. Indices are stable -
-elements can only be added at the end (append) or removed from the end (pop).
+A list of weights with $O(\log^* N)$ weighted random sampling. Appending, popping
+from the end and changing a weight are fast; operations that shift other
+elements (`insert`, `del`, `remove`, `reverse`, `sort`) rebuild the sampler in
+linear time.
 
 ```python
 from dynamic_random_sampler import SamplerList
@@ -53,7 +55,7 @@ index = sampler.sample()
 weight = sampler[0]     # Get weight at index 0
 sampler[0] = 10.0       # Update weight at index 0
 
-# Add and remove elements (at end only - indices stay stable)
+# Add and remove elements at the end
 sampler.append(5.0)     # Add weight 5.0 at end
 sampler.extend([1.0, 2.0])  # Add multiple weights
 sampler.pop()           # Remove and return last element
@@ -110,8 +112,12 @@ where elements are partitioned by weight ranges. Key optimizations include:
 
 - $O(1)$ **random child access**: Dual Vec+HashMap storage for rejection sampling
 - **Gumbel-max trick**: Log-space sampling without normalization
-- **Weight caching**: Avoid redundant log-sum-exp computations
-- **Lazy propagation**: Small weight changes don't propagate through tree
+- **Incremental range totals**: Running sums avoid redundant log-sum-exp computations
+
+The $O(\log^* N)$ bounds are the paper's. This implementation chooses which tree
+to sample from by looking at every root range, which adds a cost proportional to
+the number of distinct binary exponents among the weights; see
+[docs/algorithm.md](docs/algorithm.md#differences-from-the-paper).
 
 ### Benchmarks
 
@@ -150,7 +156,7 @@ mathematical notation.
 
 ### Requirements
 
-- Rust 1.75+
+- Rust (a recent stable toolchain; CI lints with the version pinned in `.github/workflows/rust.yml`)
 - Python 3.12+
 - [uv](https://github.com/astral-sh/uv) (Python package manager)
 - [just](https://github.com/casey/just) (command runner)
@@ -160,13 +166,13 @@ mathematical notation.
 ```bash
 just install    # Install all dependencies
 just build      # Build the Rust extension
-just test       # Run fast tests
-just test-slow  # Run slow tests (statistical validation)
-just test-all   # Run all tests
+just test       # Run the Python tests
+just test-rust  # Run the Rust tests
+just test-slow  # Run only the slow Python tests
 just lint       # Run all linters
 just format     # Format all code
 just check      # Run full quality check
-cargo bench     # Run benchmarks
+just bench      # Run benchmarks
 ```
 
 ### Project Structure
@@ -181,11 +187,14 @@ src/
     tree.rs       # Immutable tree for sampling
     update.rs     # MutableTree with insert/delete/update
     config.rs     # Section 4 optimization configuration
-    stats.rs      # Chi-squared testing
+    stats.rs      # Statistical tests of the sampling distribution
+    debug.rs      # Timeouts and state dumps (debug-timeout feature)
   lib.rs          # PyO3 bindings
+python/
+  dynamic_random_sampler/  # Python package (re-exports, type stubs)
 tests/
-  test_distributions.rs  # Rust statistical tests
-  test_hypothesis.py     # Property-based Python tests
+  *.rs                   # Rust integration tests
+  *.py                   # Python tests (pytest + Hypothesis)
 benches/
   sampling.rs     # Criterion benchmarks
 docs/

@@ -40,6 +40,8 @@ dev = [
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+# Where the first-party package lives, for import sorting.
+src = ["python"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]

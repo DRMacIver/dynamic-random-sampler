@@ -177,7 +177,7 @@ release:
     # Get the version that was set
     VERSION=$(uv run python scripts/release.py --version-only)
     # Commit version update
-    git add pyproject.toml uv.lock src/
+    git add pyproject.toml uv.lock
     git commit -m "Release $VERSION"
     # Create and push tag
     git tag "v$VERSION"
