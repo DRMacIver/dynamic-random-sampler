@@ -227,3 +227,24 @@ fn range_total_with_out_of_interval_children() {
     range.remove_child(0);
     assert!((range.total_log_weight() - 0.5).abs() < 1e-9);
 }
+
+/// Taking a much larger child's weight out of a range's total does not lose
+/// the smaller children: the running sum must not have absorbed them.
+#[test]
+fn range_total_after_large_child_shrinks() {
+    for big in [52.0, 53.0, 400.0] {
+        let mut range = Range::new(0);
+        range.add_child(0, big);
+        range.add_child(1, 0.0);
+        range.update_child_weight(0, 0.0);
+        let total = range.total_log_weight();
+        assert!((total - 1.0).abs() < 1e-9, "big child 2^{big}: {total}");
+
+        let mut range = Range::new(0);
+        range.add_child(0, 0.0);
+        range.add_child(1, big);
+        range.remove_child(1);
+        let total = range.total_log_weight();
+        assert!(total.abs() < 1e-9, "big child 2^{big}: {total}");
+    }
+}

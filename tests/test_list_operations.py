@@ -34,12 +34,23 @@ def test_negative_weights_rejected() -> None:
         SamplerList([1.0, -1.0])
 
 
-def test_zero_weight_rejected_in_construction() -> None:
-    """Verify zero weights are rejected during construction."""
+def test_zero_weight_allowed_in_construction() -> None:
+    """A zero weight gives an element that is present but never sampled."""
     from dynamic_random_sampler import SamplerList
 
+    sampler = SamplerList([1.0, 0.0, 2.0], seed=0)
+    assert list(sampler) == [1.0, 0.0, 2.0]
+    assert all(sampler.sample() != 1 for _ in range(200))
+
+
+def test_all_zero_weights_cannot_be_sampled() -> None:
+    """A sampler built from only zero weights has nothing to sample."""
+    from dynamic_random_sampler import SamplerList
+
+    sampler = SamplerList([0.0, 0.0])
+    assert len(sampler) == 2
     with pytest.raises(ValueError):
-        SamplerList([1.0, 0.0])
+        sampler.sample()
 
 
 # =============================================================================
@@ -558,3 +569,6 @@ def test_repr_is_a_python_expression() -> None:
     sampler[0] = 0
     assert repr(sampler) == "SamplerList([0.0, 2.5, 1e+300])"
     assert repr(SamplerList()) == "SamplerList([])"
+
+    rebuilt = eval(repr(sampler), {"SamplerList": SamplerList})
+    assert list(rebuilt) == list(sampler)

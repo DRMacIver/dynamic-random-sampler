@@ -32,10 +32,14 @@ use crate::core::log_sum_exp;
 /// Largest distance (in `$\log_2$`) between a child's weight and the top of
 /// its range's interval for which the weight is kept in the running sum.
 ///
-/// Children belong within a small factor of the interval, so this only
-/// excludes weights that would overflow or vanish in the sum; a range holding
-/// any such child computes its total from scratch instead.
-const MAX_SUMMABLE_OFFSET: f64 = 500.0;
+/// Taking a weight out of the running sum leaves behind the rounding error
+/// from when it was added, which is in proportion to the largest weight the
+/// sum then held. Keeping the summed weights within a factor of `2^8` of the
+/// top of the interval keeps that error negligible beside any weight still in
+/// the sum. Children belong within a small factor of the interval, so this
+/// only excludes ones put somewhere they do not belong; a range holding any
+/// such child computes its total from scratch instead.
+const MAX_SUMMABLE_OFFSET: f64 = 8.0;
 
 /// Number of changes, beyond the number of children, after which the running
 /// sum is recomputed exactly to stop rounding errors accumulating.

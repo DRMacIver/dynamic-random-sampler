@@ -94,7 +94,7 @@ mod python_bindings {
             self.tree.update(idx, to_log_weight(weight));
         }
 
-        /// Validate a weight value for construction/append (must be positive).
+        /// Validate a weight value for append/insert (must be positive).
         fn validate_positive_weight(weight: f64) -> PyResult<()> {
             if weight <= 0.0 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -109,7 +109,8 @@ mod python_bindings {
             Ok(())
         }
 
-        /// Validate a weight value for update (can be zero for soft exclusion).
+        /// Validate a weight value for construction/update (can be zero for
+        /// soft exclusion).
         fn validate_nonnegative_weight(weight: f64) -> PyResult<()> {
             if weight < 0.0 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -243,23 +244,26 @@ mod python_bindings {
     impl SamplerList {
         /// Create a new sampler from a list of weights.
         ///
-        /// Weights must be positive (or empty to start with an empty sampler).
+        /// Weights must be non-negative. A weight of 0 gives an element that
+        /// is in the list but never sampled, as setting its weight to 0
+        /// later would, so that a sampler can always be rebuilt from its own
+        /// weights.
         ///
         /// # Arguments
         ///
-        /// * `weights` - List of positive weights (can be empty)
+        /// * `weights` - List of non-negative weights (can be empty)
         /// * `seed` - Optional seed for the random number generator. If None, uses entropy
         ///
         /// # Errors
         ///
-        /// Returns error if weights contains non-positive values.
+        /// Returns error if weights contains negative, infinite or NaN values.
         #[new]
         #[pyo3(signature = (weights=None, *, seed=None))]
         #[allow(clippy::needless_pass_by_value)]
         pub fn new(weights: Option<Vec<f64>>, seed: Option<u64>) -> PyResult<Self> {
             let weights = weights.unwrap_or_default();
             for &w in &weights {
-                Self::validate_positive_weight(w)?;
+                Self::validate_nonnegative_weight(w)?;
             }
             let tree = MutableTree::new(weights.iter().copied().map(to_log_weight).collect());
             let rng = seed.map_or_else(ChaCha8Rng::from_entropy, ChaCha8Rng::seed_from_u64);
@@ -460,7 +464,8 @@ mod python_bindings {
         /// Return a string representation.
         ///
         /// Weights are written as Python writes them, so that the result is
-        /// a valid Python expression.
+        /// a Python expression that evaluates to a sampler with the same
+        /// weights.
         fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
             let weights = self
                 .weights
