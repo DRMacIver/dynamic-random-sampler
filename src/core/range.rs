@@ -8,8 +8,13 @@
 //! - Range number j determines the weight interval `[2^(j-1), 2^j)`
 //! - Total weight of a range is the sum of all children's weights
 //! - Degree is the number of children
-//! - Root ranges have degree 1 (only one child)
-//! - Non-root ranges have degree >= 2
+//! - Root ranges have degree below the degree bound d (see
+//!   [`OptimizationConfig`](crate::core::OptimizationConfig)); with the basic
+//!   d = 2 that means exactly one child
+//! - Non-root ranges have degree >= d, and are children of a range one level up
+//!
+//! With a tolerance factor b, a child whose weight changes stays in its range
+//! for as long as the weight is within `[(1-b) * 2^(j-1), (2+b) * 2^(j-1))`.
 //!
 //! # Implementation Note
 //!
@@ -142,14 +147,6 @@ impl Range {
         self.children_vec.is_empty()
     }
 
-    /// Check if this is a root range (has exactly one child).
-    ///
-    /// Root ranges are stored in level tables rather than parent ranges.
-    #[must_use]
-    pub const fn is_root(&self) -> bool {
-        self.children_vec.len() == 1
-    }
-
     /// Add a child to this range.
     ///
     /// # Arguments
@@ -233,19 +230,10 @@ impl Range {
 
     /// Get the total log-weight of all children.
     ///
-    /// Returns `NEG_INFINITY` if the range is empty. Equivalent to
-    /// [`compute_total_log_weight`](Self::compute_total_log_weight).
-    #[must_use]
-    pub fn total_log_weight(&mut self) -> f64 {
-        self.compute_total_log_weight()
-    }
-
-    /// Get the total log-weight of all children.
-    ///
     /// Returns `NEG_INFINITY` if the range is empty. Takes constant time
     /// unless a child's weight is far outside the range's interval.
     #[must_use]
-    pub fn compute_total_log_weight(&self) -> f64 {
+    pub fn total_log_weight(&self) -> f64 {
         if self.children_vec.is_empty() {
             return f64::NEG_INFINITY;
         }
@@ -360,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_total_weight_empty_range() {
-        let mut range = Range::new(2);
+        let range = Range::new(2);
         let total = range.total_log_weight();
         assert!(total.is_infinite() && total < 0.0);
     }
@@ -432,18 +420,6 @@ mod tests {
         assert_eq!(range.degree(), 2);
         range.add_child(2, 1.9);
         assert_eq!(range.degree(), 3);
-    }
-
-    #[test]
-    fn test_root_range_has_degree_one() {
-        let mut range = Range::new(2);
-        assert!(!range.is_root()); // Empty is not root
-
-        range.add_child(0, 1.0);
-        assert!(range.is_root()); // Degree 1 is root
-
-        range.add_child(1, 1.5);
-        assert!(!range.is_root()); // Degree 2 is not root
     }
 
     // -------------------------------------------------------------------------
@@ -538,17 +514,17 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_total_log_weight_immutable() {
+    fn test_total_log_weight_immutable() {
         let mut range = Range::new(2);
         range.add_child(0, 1.0);
         range.add_child(1, 2.0);
 
         // Immutable version works without mutable reference
-        let total = range.compute_total_log_weight();
+        let total = range.total_log_weight();
         assert!(total > 0.0);
 
         // Can call multiple times on immutable reference
-        let total2 = range.compute_total_log_weight();
+        let total2 = range.total_log_weight();
         assert!((total - total2).abs() < 1e-15);
     }
 

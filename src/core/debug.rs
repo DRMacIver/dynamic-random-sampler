@@ -10,10 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Default timeout duration for operations (1 second).
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// Maximum iterations allowed in rejection sampling before we consider it stuck.
-pub const MAX_REJECTION_ITERATIONS: usize = 1_000_000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A guard that tracks operation duration and panics if it exceeds the timeout.
 ///
@@ -201,7 +198,7 @@ pub fn dump_range_state(range: &crate::core::Range) {
     let range_num = range.range_number();
     let degree = range.degree();
     let is_empty = range.is_empty();
-    let total_lw = range.compute_total_log_weight();
+    let total_lw = range.total_log_weight();
     let upper_bound = 2.0_f64.powi(range_num);
     eprintln!("[DEBUG] Range {range_num} state:");
     eprintln!("  - degree: {degree}");
@@ -227,7 +224,7 @@ pub fn dump_level_state(level: &crate::core::Level) {
     eprintln!("  - root_count: {}", level.root_count());
     eprintln!(
         "  - root_total_log_weight: {}",
-        level.compute_root_total_log_weight()
+        level.root_total_log_weight()
     );
     for (j, range) in level.root_ranges() {
         eprintln!("  - root range {}: degree={}", j, range.degree());
@@ -250,7 +247,7 @@ pub fn dump_tree_state(tree: &crate::core::Tree) {
                 "  - level {}: {} roots, total_weight={}",
                 level_num,
                 level.root_count(),
-                level.compute_root_total_log_weight().exp2()
+                level.root_total_log_weight().exp2()
             );
         }
     }

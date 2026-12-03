@@ -41,8 +41,6 @@ pub struct Level {
     /// A range `$R_j^{(\ell)}$` is stored at key j. Ordered, so that iterating
     /// over the ranges (and so sampling with a seeded generator) is deterministic.
     ranges: BTreeMap<i32, Range>,
-    /// Cache of total weight of all root ranges
-    cached_root_total_log_weight: Option<f64>,
     /// Optimization configuration (tolerance and degree bound)
     config: OptimizationConfig,
 }
@@ -68,7 +66,6 @@ impl Level {
         Self {
             level_number,
             ranges: BTreeMap::new(),
-            cached_root_total_log_weight: None,
             config,
         }
     }
@@ -105,7 +102,6 @@ impl Level {
 
     /// Get a mutable reference to a range by its range number.
     pub fn get_range_mut(&mut self, range_number: i32) -> Option<&mut Range> {
-        self.cached_root_total_log_weight = None;
         self.ranges.get_mut(&range_number)
     }
 
@@ -113,7 +109,6 @@ impl Level {
     ///
     /// If the range doesn't exist, creates an empty one.
     pub fn get_or_create_range(&mut self, range_number: i32) -> &mut Range {
-        self.cached_root_total_log_weight = None;
         self.ranges
             .entry(range_number)
             .or_insert_with(|| Range::new(range_number))
@@ -161,7 +156,6 @@ impl Level {
     /// # Returns
     /// The removed child's log-weight, or None if not found
     pub fn remove_child(&mut self, range_number: i32, child_index: usize) -> Option<f64> {
-        self.cached_root_total_log_weight = None;
         if let Some(range) = self.ranges.get_mut(&range_number) {
             let result = range.remove_child(child_index);
             // Remove empty ranges
@@ -229,35 +223,10 @@ impl Level {
 
     /// Compute the total log-weight of all root ranges (weight of `$T_\ell$`).
     ///
-    /// This is used in Step 1 of the sampling algorithm.
     /// Root ranges are those with degree < `min_degree`.
     #[must_use]
-    pub fn root_total_log_weight(&mut self) -> f64 {
-        if let Some(cached) = self.cached_root_total_log_weight {
-            return cached;
-        }
-
-        let min_degree = self.config.min_degree();
-        let total = log_sum_exp(
-            self.ranges
-                .values_mut()
-                .filter(|r| !r.is_empty() && r.degree() < min_degree)
-                .map(Range::total_log_weight),
-        );
-        self.cached_root_total_log_weight = Some(total);
-        total
-    }
-
-    /// Compute the total log-weight of all root ranges (immutable version).
-    #[must_use]
-    pub fn compute_root_total_log_weight(&self) -> f64 {
-        let min_degree = self.config.min_degree();
-        log_sum_exp(
-            self.ranges
-                .values()
-                .filter(|r| !r.is_empty() && r.degree() < min_degree)
-                .map(Range::compute_total_log_weight),
-        )
+    pub fn root_total_log_weight(&self) -> f64 {
+        log_sum_exp(self.root_ranges().map(|(_, r)| r.total_log_weight()))
     }
 
     /// Iterate over all ranges at this level.
@@ -479,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_root_total_log_weight_empty() {
-        let mut level = Level::new(1);
+        let level = Level::new(1);
         let total = level.root_total_log_weight();
         assert!(total.is_infinite() && total < 0.0);
     }

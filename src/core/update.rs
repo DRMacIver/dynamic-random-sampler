@@ -21,12 +21,13 @@
 //! 2. An element only changes its parent range when its weight moves
 //!    outside the tolerated interval (requires change of at least `$b \cdot 2^{j-1}$`)
 //!
-//! 3. The degree bound d >= 16 limits how many parent changes can cascade
+//! 3. The degree bound d limits how many parent changes can cascade
 //!
 //! This achieves O(log* N) amortized expected update time.
 
 use crate::core::debug::TimeoutGuard;
 use crate::core::sampler::sample_from_levels;
+use crate::core::tree::{build_levels, range_child_index};
 use crate::core::{
     compute_range_number, is_deleted_weight, Level, OptimizationConfig, Range, Tree,
     DELETED_LOG_WEIGHT,
@@ -34,8 +35,8 @@ use crate::core::{
 
 /// A mutable tree that supports weight updates.
 ///
-/// This struct wraps a `Tree` and provides methods to update element weights
-/// while maintaining the tree structure.
+/// Holds the same forest of levels as a [`Tree`], and keeps it up to date
+/// incrementally as element weights change.
 ///
 /// With Section 4 optimizations enabled, updates use tolerance-based lazy
 /// propagation to achieve O(log* N) amortized expected update time.
@@ -69,22 +70,8 @@ impl MutableTree {
     /// Create a new mutable tree with custom optimization configuration.
     #[must_use]
     pub fn with_config(log_weights: Vec<f64>, config: OptimizationConfig) -> Self {
-        let tree = Tree::with_config(log_weights, config);
-        Self::from_tree(&tree)
-    }
-
-    /// Create a mutable tree from an existing immutable tree.
-    fn from_tree(tree: &Tree) -> Self {
-        Self::new_internal(tree)
-    }
-
-    fn new_internal(tree: &Tree) -> Self {
-        let element_log_weights: Vec<f64> = (0..tree.len())
-            .filter_map(|i| tree.element_log_weight(i))
-            .collect();
-
         // Cache the range number for each element (use i32::MIN for deleted elements)
-        let element_ranges: Vec<i32> = element_log_weights
+        let element_ranges = log_weights
             .iter()
             .map(|&lw| {
                 if is_deleted_weight(lw) {
@@ -94,51 +81,13 @@ impl MutableTree {
                 }
             })
             .collect();
-
-        let config = *tree.config();
-
-        let mut result = Self {
-            element_log_weights: element_log_weights.clone(),
+        let levels = build_levels(&log_weights, config);
+        Self {
+            element_log_weights: log_weights,
             element_ranges,
-            levels: Vec::new(),
+            levels,
             config,
-        };
-
-        if element_log_weights.is_empty() {
-            return result;
         }
-
-        // Rebuild the tree from scratch with ownership
-        let mut level1 = Level::with_config(1, config);
-        for (idx, &log_weight) in element_log_weights.iter().enumerate() {
-            level1.insert_child(idx, log_weight);
-        }
-        result.levels.push(level1);
-
-        // Build higher levels
-        loop {
-            let current_level_num = result.levels.len();
-            let current_level = &result.levels[current_level_num - 1];
-
-            let non_roots: Vec<_> = current_level
-                .non_root_ranges()
-                .map(|(j, r)| (j, r.compute_total_log_weight()))
-                .collect();
-
-            if non_roots.is_empty() {
-                break;
-            }
-
-            let mut next_level = Level::with_config(current_level_num + 1, config);
-            for (range_number, range_log_weight) in non_roots {
-                #[allow(clippy::cast_sign_loss)]
-                let child_idx = range_number as usize;
-                next_level.insert_child(child_idx, range_log_weight);
-            }
-            result.levels.push(next_level);
-        }
-
-        result
     }
 
     /// Get the optimization configuration.
@@ -383,8 +332,7 @@ impl MutableTree {
     ///
     /// `level_num` is 1-indexed: level 1 = `self.levels[0]`, level 2 = `self.levels[1]`, etc.
     fn sync_parent_entry(&mut self, level_num: usize, range_number: i32) {
-        #[allow(clippy::cast_sign_loss)]
-        let child_idx = range_number as usize;
+        let child_idx = range_child_index(range_number);
 
         // What the next level should record: the total weight of the range if
         // it is non-root, nothing if it is a root or no longer exists.
@@ -392,7 +340,7 @@ impl MutableTree {
         let desired = level
             .get_range(range_number)
             .filter(|_| !level.is_root_range(range_number))
-            .map(Range::compute_total_log_weight);
+            .map(Range::total_log_weight);
 
         // Where the next level currently records it, if anywhere.
         let current = self
@@ -1223,13 +1171,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mutable_tree_from_tree_with_deleted() {
+    fn test_mutable_tree_with_deleted() {
         use crate::core::DELETED_LOG_WEIGHT;
 
         // Create a tree with some deleted elements
         let weights = vec![1.0, DELETED_LOG_WEIGHT, 2.0, DELETED_LOG_WEIGHT, 3.0];
-        let tree = Tree::with_config(weights, OptimizationConfig::basic());
-        let mutable = MutableTree::from_tree(&tree);
+        let mutable = MutableTree::with_config(weights, OptimizationConfig::basic());
 
         // Verify the deleted elements are tracked
         assert!(mutable.is_deleted(1));

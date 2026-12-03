@@ -5,8 +5,14 @@
 //!
 //! The sampling algorithm works in three steps:
 //! 1. Select a level table `$T_\ell$` with probability proportional to `$\text{weight}(T_\ell)$`
-//! 2. From `$T_\ell$`, select a root range `$R_j$` using the first-fit method
+//! 2. From `$T_\ell$`, select a root range `$R_j$` with probability proportional to its weight
 //! 3. Walk down the tree from `R_j` using rejection sampling until reaching an element
+//!
+//! Steps 1 and 2 are done together, by a single scan over the root ranges of
+//! every level. The paper does them in constant time with lookup tables that
+//! depend on its word-RAM model; the scan instead takes time proportional to
+//! the number of root ranges, which is at most the number of distinct binary
+//! exponents among the weights at each level.
 //!
 //! # Debug Features
 //!
@@ -20,61 +26,12 @@ use rand::Rng;
 #[cfg(feature = "debug-timeout")]
 use crate::core::debug::dump_range_state;
 use crate::core::debug::{IterationCounter, TimeoutGuard};
+use crate::core::tree::child_range_number;
 use crate::core::{Level, Range, Tree};
 
 /// Maximum iterations for rejection sampling before considering it stuck.
 /// This is a safety limit - normal operation should never approach this.
 const MAX_REJECTION_ITERATIONS: usize = 1_000_000;
-
-/// Sample from a categorical distribution using the Gumbel-max trick.
-///
-/// Given log-weights `log_w_i`, samples index `i` with probability `w_i / sum(w)`.
-/// This is done by computing `argmax_i (log_w_i + G_i)` where `G_i ~ Gumbel(0,1)`.
-///
-/// # Key advantage
-/// Works entirely in log space, avoiding overflow for extreme weight ranges.
-/// Weights can span from `1e-300` to `1e300` without numerical issues.
-///
-/// # Algorithm
-/// 1. For each index, add independent `Gumbel(0,1)` noise to its log-weight
-/// 2. Return the index with the maximum perturbed value
-///
-/// # Arguments
-/// * `log_weights` - Iterator over log-weights (`$\log_2$` of actual weights). Can be any iterator.
-/// * `rng` - Random number generator
-///
-/// # Returns
-/// Index of the selected element, or `None` if no valid weights exist.
-fn gumbel_max_sample<R: Rng>(log_weights: impl Iterator<Item = f64>, rng: &mut R) -> Option<usize> {
-    let mut best_idx = None;
-    let mut best_value = f64::NEG_INFINITY;
-
-    for (idx, log_weight) in log_weights.enumerate() {
-        // Skip elements with weight 0 (log = -infinity)
-        if log_weight.is_infinite() && log_weight < 0.0 {
-            continue;
-        }
-
-        // Generate Gumbel(0, 1) noise: -log(-log(U)) where U ~ Uniform(0, 1)
-        // Note: U=0 or U=1 has probability 0 with f64, so we use gen_range for safety
-        // without loop overhead. If U happens to be exactly 0 or 1 (astronomically rare),
-        // the result will be -inf or inf, which is fine for argmax.
-        let u: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
-        let gumbel = -(-u.ln()).ln();
-
-        // Compute perturbed log-weight
-        // Our log-weights are in log_2, but Gumbel-max assumes natural log.
-        // Since we only care about argmax, we scale Gumbel by LOG2_E: log_2(w) + Gumbel / ln(2)
-        let perturbed = gumbel.mul_add(std::f64::consts::LOG2_E, log_weight);
-
-        if perturbed > best_value {
-            best_value = perturbed;
-            best_idx = Some(idx);
-        }
-    }
-
-    best_idx
-}
 
 /// Sample a random element from the tree according to the weight distribution.
 ///
@@ -82,10 +39,11 @@ fn gumbel_max_sample<R: Rng>(log_weights: impl Iterator<Item = f64>, rng: &mut R
 ///
 /// # Algorithm (Section 2.2)
 /// 1. Select level `$\ell$` with probability `$\text{weight}(T_\ell) / \sum \text{weight}(T_i)$`
-/// 2. Select root range `$R_j$` from `$T_\ell$` using first-fit method
+/// 2. Select root range `$R_j$` from `$T_\ell$` in proportion to its weight
 /// 3. Walk down from `R_j` using rejection sampling
 ///
-/// Expected time: `O(log* N)`
+/// Expected time: `O(log* N)` for step 3, plus a scan of the root ranges
+/// for steps 1 and 2.
 ///
 /// # Panics
 ///
@@ -105,11 +63,8 @@ pub fn sample<R: Rng>(tree: &Tree, rng: &mut R) -> Option<usize> {
 pub(crate) fn sample_from_levels<R: Rng>(levels: &[Level], rng: &mut R) -> Option<usize> {
     let _guard = TimeoutGuard::new("sample");
 
-    // Step 1: Select a level table with probability proportional to its weight
-    let level_num = select_level(levels, rng)?;
-
-    // Step 2: Select a root range from the level
-    let range = select_root_range(&levels[level_num - 1], rng)?;
+    // Steps 1 and 2: select a root range, from any level table
+    let (level_num, range) = select_root_range(levels, rng)?;
 
     // Debug assertion: range should have children
     debug_assert!(
@@ -123,56 +78,54 @@ pub(crate) fn sample_from_levels<R: Rng>(levels: &[Level], rng: &mut R) -> Optio
     walk_down(levels, level_num, range, rng)
 }
 
-/// Select a level with probability proportional to its root total weight.
+/// Select a root range, from any level, with probability proportional to its
+/// total weight. Returns it with its (1-indexed) level number.
 ///
-/// Uses the Gumbel-max trick to sample in log space, avoiding overflow
-/// for extreme weight ranges. Returns the 1-indexed level number.
-fn select_level<R: Rng>(levels: &[Level], rng: &mut R) -> Option<usize> {
-    let level_weights = levels.iter().map(Level::compute_root_total_log_weight);
-
-    // Use Gumbel-max to sample a level (returns 0-indexed, convert to 1-indexed)
-    gumbel_max_sample(level_weights, rng).map(|idx| idx + 1)
-}
-
-/// Select a root range from a level proportional to its total weight.
+/// This combines steps 1 and 2 of the paper's algorithm: choosing a level
+/// table in proportion to its weight and then a root range within it in
+/// proportion to the range's weight is the same as choosing among all the
+/// root ranges in proportion to their weights.
 ///
-/// Uses the Gumbel-max trick to sample in log space, avoiding overflow
-/// for extreme weight ranges.
+/// Uses the Gumbel-max trick: add independent `Gumbel(0, 1)` noise to the
+/// (natural) logarithm of each weight and take the largest. This works
+/// entirely in log space, so weights spanning the whole `f64` range cannot
+/// overflow or vanish.
 ///
-/// Note: The paper describes a first-fit method that relies on rejection sampling
-/// within ranges to correct the distribution. However, this only works when ranges
-/// have multiple elements. For small trees or ranges with single elements, we must
-/// select proportional to actual weight to ensure correct sampling distribution.
-fn select_root_range<'a, R: Rng>(level: &'a Level, rng: &mut R) -> Option<&'a Range> {
-    // Single-pass Gumbel-max sampling without Vec allocation
-    let mut best_range: Option<&'a Range> = None;
+/// Note: the paper selects the root in constant time using lookup tables,
+/// which rely on its word-RAM model. This scans every root range instead, so
+/// takes time proportional to the number of root ranges: at most one per
+/// distinct binary exponent among the weights at each level.
+fn select_root_range<'a, R: Rng>(levels: &'a [Level], rng: &mut R) -> Option<(usize, &'a Range)> {
+    let mut best: Option<(usize, &'a Range)> = None;
     let mut best_value = f64::NEG_INFINITY;
 
-    for (_, range) in level.root_ranges() {
-        let log_weight = range.compute_total_log_weight();
+    for (level_idx, level) in levels.iter().enumerate() {
+        for (_, range) in level.root_ranges() {
+            let log_weight = range.total_log_weight();
 
-        // Invariant: ranges in root_ranges() always have positive total weight
-        // (empty ranges are removed, and insert_child skips deleted elements)
-        debug_assert!(
-            !(log_weight.is_infinite() && log_weight < 0.0),
-            "Root range {} has zero total weight",
-            range.range_number()
-        );
+            // Invariant: ranges in root_ranges() always have positive total weight
+            // (empty ranges are removed, and insert_child skips deleted elements)
+            debug_assert!(
+                log_weight != f64::NEG_INFINITY,
+                "Root range {} has zero total weight",
+                range.range_number()
+            );
 
-        // Generate Gumbel(0, 1) noise
-        let u: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
-        let gumbel = -(-u.ln()).ln();
+            // Gumbel(0, 1) noise is -ln(-ln(U)) for U uniform on (0, 1).
+            let u: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
+            let gumbel = -(-u.ln()).ln();
 
-        // Compute perturbed log-weight (scale Gumbel by LOG2_E for log2 weights)
-        let perturbed = gumbel.mul_add(std::f64::consts::LOG2_E, log_weight);
+            // The weights are base-2 logarithms, so scale the noise to match.
+            let perturbed = gumbel.mul_add(std::f64::consts::LOG2_E, log_weight);
 
-        if perturbed > best_value {
-            best_value = perturbed;
-            best_range = Some(range);
+            if best.is_none() || perturbed > best_value {
+                best_value = perturbed;
+                best = Some((level_idx + 1, range));
+            }
         }
     }
 
-    best_range
+    best
 }
 
 /// Walk down from a range at a given level to select an element.
@@ -212,8 +165,9 @@ fn walk_down<R: Rng>(
         );
 
         // At level 1, children are elements - sample directly
+        let level = &levels[current_level - 1];
         if current_level == 1 {
-            return sample_from_range(current_range, rng);
+            return sample_from_range(level, current_range, rng);
         }
 
         // Debug assertion: current_range should have children at higher levels
@@ -226,11 +180,10 @@ fn walk_down<R: Rng>(
 
         // At higher levels, children are ranges from the previous level
         // Use rejection sampling to select a child
-        let child_index = sample_from_range(current_range, rng)?;
+        let child_index = sample_from_range(level, current_range, rng)?;
 
         // The child_index at level > 1 refers to a range number at level - 1
-        #[allow(clippy::cast_possible_wrap)]
-        let child_range_number = child_index as i32;
+        let child_range_number = child_range_number(child_index);
 
         let next_range = levels[current_level - 2].get_range(child_range_number)?;
 
@@ -247,30 +200,37 @@ fn walk_down<R: Rng>(
     }
 }
 
-/// Sample a child from a range using rejection sampling.
+/// Sample a child from a range of the given level using rejection sampling.
 ///
 /// Samples proportional to child weights.
 ///
 /// # Algorithm
 ///
-/// Uses log-space arithmetic to avoid overflow with large range numbers.
-/// Accept probability is computed as:
-/// - `accept_prob` = weight / `upper_bound` = 2^`log_weight` / 2^j = 2^(`log_weight` - j)
+/// Repeatedly picks a child uniformly at random and accepts it with
+/// probability `weight / bound`, where `bound` is the upper end of the
+/// interval of weights the range tolerates: `2^j` for range `j` without a
+/// tolerance factor, `(2+b) * 2^(j-1)` with tolerance factor `b`. Every
+/// child's weight is below the bound, so this is a probability, and it is at
+/// least `(1-b)/(2+b)`, so the expected number of attempts is constant.
 ///
-/// For very large or small exponents, we clamp the `accept_prob` to \[0, 1\].
+/// The probability is computed in log space to avoid overflow with large
+/// range numbers.
 ///
 /// # Panics
 ///
 /// Panics if rejection sampling exceeds `MAX_REJECTION_ITERATIONS` iterations.
 /// With `debug-timeout` feature: also panics if the operation exceeds 1 second.
-fn sample_from_range<R: Rng>(range: &Range, rng: &mut R) -> Option<usize> {
+fn sample_from_range<R: Rng>(level: &Level, range: &Range, rng: &mut R) -> Option<usize> {
     let degree = range.degree();
     // Invariant: walk_down only calls this on non-empty ranges
     debug_assert!(degree > 0, "sample_from_range called on empty range");
 
     let j = range.range_number();
-    // Use log-space upper bound to avoid overflow: log2(2^j) = j
-    let log_upper_bound = f64::from(j);
+    // A child may weigh more than 2^j when a tolerance factor is in use, so
+    // the bound must be the top of the tolerated interval, not of the nominal
+    // one: otherwise such children would be accepted with probability capped
+    // at 1 and so sampled less often than their weight warrants.
+    let log_upper_bound = level.config().tolerated_upper_log(j);
 
     // Debug assertions about the range state
     debug_assert!(
@@ -320,11 +280,10 @@ fn sample_from_range<R: Rng>(range: &Range, rng: &mut R) -> Option<usize> {
         );
 
         // Compute acceptance probability in log space to avoid overflow:
-        // accept_prob = weight / upper_bound = 2^log_weight / 2^j = 2^(log_weight - j)
+        // accept_prob = weight / upper_bound = 2^(log_weight - log_upper_bound)
         //
-        // For weights in range [j-1, j), log_accept_prob is in [-1, 0),
-        // so accept_prob is always in [0.5, 1). We still clamp for robustness
-        // in case of tolerance or numerical edge cases.
+        // Every child is below the bound, so this is below 1; clamp anyway
+        // for robustness against numerical edge cases.
         let log_accept_prob = log_weight - log_upper_bound;
         let accept_prob = log_accept_prob.exp2().clamp(0.0, 1.0);
 
@@ -533,23 +492,47 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn test_select_level_single_level() {
+    fn test_select_root_range_single_level() {
         let tree = Tree::new(vec![0.0, 2.0]); // different ranges -> single level
         let mut rng = make_rng();
 
-        let level = select_level(tree.level_slice(), &mut rng);
-        assert_eq!(level, Some(1));
+        let (level, range) = select_root_range(tree.level_slice(), &mut rng).unwrap();
+        assert_eq!(level, 1);
+        assert!([1, 3].contains(&range.range_number()));
+    }
+
+    #[test]
+    fn test_select_root_range_across_levels() {
+        // Weights 2, 2 share range 2, which becomes a root at level 2 with
+        // total weight 4; weight 1024 is a root at level 1.
+        let tree = Tree::new(vec![1.0, 1.0, 10.0]);
+        let mut rng = make_rng();
+
+        let n = 100_000;
+        let level2: u32 = (0..n)
+            .map(|_| u32::from(select_root_range(tree.level_slice(), &mut rng).unwrap().0 == 2))
+            .sum();
+        let fraction = f64::from(level2) / f64::from(n);
+        let expected = 4.0 / 1028.0;
+        assert!((fraction - expected).abs() < 0.001, "got {fraction}");
+    }
+
+    #[test]
+    fn test_select_root_range_no_levels() {
+        let mut rng = make_rng();
+        assert!(select_root_range(&[], &mut rng).is_none());
     }
 
     #[test]
     fn test_sample_from_range_single_child() {
+        let level = Level::new(1);
         let mut range = Range::new(2);
         range.add_child(5, 1.0);
         let mut rng = make_rng();
 
         // Should always return 5
         for _ in 0..10 {
-            assert_eq!(sample_from_range(&range, &mut rng), Some(5));
+            assert_eq!(sample_from_range(&level, &range, &mut rng), Some(5));
         }
     }
 

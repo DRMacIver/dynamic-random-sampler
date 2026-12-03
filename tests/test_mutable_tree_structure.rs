@@ -16,7 +16,7 @@ fn assert_levels_consistent(tree: &MutableTree) {
         let level = tree.get_level(level_num).unwrap();
         let mut expected: Vec<(usize, f64)> = level
             .non_root_ranges()
-            .map(|(j, r)| (usize::try_from(j).unwrap(), r.compute_total_log_weight()))
+            .map(|(j, r)| (usize::try_from(j).unwrap(), r.total_log_weight()))
             .collect();
         expected.sort_by_key(|&(j, _)| j);
 
@@ -70,7 +70,7 @@ fn update_refreshes_parent_weight_of_old_range() {
     let level1 = t.get_level(1).unwrap();
     let level2 = t.get_level(2).unwrap();
     for (range_number, range) in level1.non_root_ranges() {
-        let expected = range.compute_total_log_weight();
+        let expected = range.total_log_weight();
         let child = usize::try_from(range_number).unwrap();
         let stored = level2
             .ranges()

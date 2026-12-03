@@ -202,14 +202,14 @@ fn range_total_tracks_incremental_changes() {
         for i in 0..1000_u32 {
             range.update_child_weight(i as usize, f64::from((i + round) % 10) / 10.0);
         }
-        assert!((range.compute_total_log_weight() - exact(&range)).abs() < 1e-9);
+        assert!((range.total_log_weight() - exact(&range)).abs() < 1e-9);
     }
     for i in 0..999 {
         range.remove_child(i);
-        assert!((range.compute_total_log_weight() - exact(&range)).abs() < 1e-9);
+        assert!((range.total_log_weight() - exact(&range)).abs() < 1e-9);
     }
     range.remove_child(999);
-    assert!(is_negative_infinity(range.compute_total_log_weight()));
+    assert!(is_negative_infinity(range.total_log_weight()));
 }
 
 /// A range still totals children whose weights lie far outside its interval.
@@ -218,12 +218,12 @@ fn range_total_with_out_of_interval_children() {
     let mut range = Range::new(1);
     range.add_child(0, 0.5);
     range.add_child(1, 5000.0);
-    assert!((range.compute_total_log_weight() - 5000.0).abs() < 1e-9);
+    assert!((range.total_log_weight() - 5000.0).abs() < 1e-9);
     range.update_child_weight(1, -5000.0);
-    assert!((range.compute_total_log_weight() - 0.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 0.5).abs() < 1e-9);
     range.update_child_weight(1, 0.5);
-    assert!((range.compute_total_log_weight() - 1.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 1.5).abs() < 1e-9);
     range.update_child_weight(0, 6000.0);
     range.remove_child(0);
-    assert!((range.compute_total_log_weight() - 0.5).abs() < 1e-9);
+    assert!((range.total_log_weight() - 0.5).abs() < 1e-9);
 }
