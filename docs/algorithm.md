@@ -18,10 +18,6 @@ achieves:
 - **Sampling**: $O(\log^* N)$ expected time
 - **Updates**: $O(\log^* N)$ amortized expected time
 
-These are the paper's bounds. This implementation differs from the paper in how
-it chooses which tree to sample from, which adds a term depending on how widely
-the weights are spread; see [Differences from the Paper](#differences-from-the-paper).
-
 where $\log^* N$ is the iterated logarithm - the number of times you must apply $\log_2$
 to $N$ before reaching $\leq 1$. For all practical values of $N$ (up to $2^{65536}$),
 $\log^* N \leq 5$.
@@ -101,14 +97,39 @@ weight of its level table $T_\ell$:
 $$P(\text{level } \ell) = \frac{\text{weight}(T_\ell)}{\sum_i \text{weight}(T_i)}$$
 
 and then selects a root range $R_j$ from $T_\ell$ with probability proportional
-to its total weight. Together these select one root range, out of all the root
-ranges at every level, with probability proportional to its weight, and that is
-how this implementation does it, in a single pass using the **Gumbel-max trick**:
+to its total weight, by searching the root ranges from the largest $j$ down.
+The search is fast because the weights of root ranges fall geometrically with
+$j$, so it expects to stop within the first few.
 
-1. For each root range $R$, compute $\ln(\text{weight}(R)) + G_R$ where $G_R \sim \text{Gumbel}(0,1)$
-2. Return the root range with maximum perturbed value
+Together these two steps select one root range, out of all the root ranges at
+every level, with probability proportional to its weight. This implementation
+does both at once, with the same largest-first search, over the root ranges of
+all the levels together.
 
-The Gumbel-max trick works in log space, avoiding overflow issues.
+The paper's search compares a uniform variate with the cumulative weights
+divided by the total weight $W$. Rather than maintain $W$, the implementation
+decides for each root range in turn whether to stop there, which it should do
+with probability
+
+$$\frac{\text{weight}(R)}{S}, \quad S = \text{weight of } R \text{ and all the root ranges after it.}$$
+
+$S$ is not known without looking at every remaining root range, but it is
+bounded. A root range numbered $j$ has fewer than $d$ children each weighing
+less than $(2+b) 2^{j-1}$, so all the root ranges numbered $j$ or less, on all
+$L$ levels, weigh less than $L (d-1) (2+b) 2^j$ between them. So after looking
+at the next few root ranges,
+
+$$\text{seen} \leq S < \text{seen} + L (d-1) (2+b) 2^{j'}$$
+
+where $j'$ is the number of the first range not yet looked at. To decide, draw
+$U$ uniformly from $[0, 1)$: stop if $U \cdot \text{upper} < \text{weight}(R)$,
+move on if $U \cdot \text{lower} \geq \text{weight}(R)$, and otherwise look at
+one more range to tighten the bounds. The bounds close in geometrically, so
+this settles after a constant expected number of ranges, and the decision is
+exactly the one the true $S$ would give.
+
+All of this is done relative to $2^j$ for the range being decided, so that
+weights spanning the whole `f64` range cannot overflow.
 
 ### Step 3: Walk Down the Tree
 
@@ -218,17 +239,6 @@ To compute $\log(\sum_i w_i)$ from $\log(w_i)$ values without overflow:
 
 $$\log\left(\sum_i w_i\right) = \max_i(\log w_i) + \log\left(\sum_i 2^{\log w_i - \max}\right)$$
 
-### Gumbel-Max Sampling
-
-For categorical sampling from weights $w_i$:
-
-1. Generate $G_i \sim \text{Gumbel}(0,1) = -\log(-\log(U_i))$ where $U_i \sim \text{Uniform}(0,1)$
-2. Return $\arg\max_i (\log w_i + G_i)$
-
-This is equivalent to sampling index $i$ with probability $\frac{w_i}{\sum_j w_j}$.
-
-Advantage: Works entirely in log space without normalizing weights.
-
 ### Numerical Considerations
 
 - Weights stored as $\log_2(w)$ in `f64`
@@ -250,19 +260,18 @@ Space complexity: $O(N)$
 
 ## Differences from the Paper
 
-- **Selecting a root range** (steps 1 and 2 of sampling). The paper searches the
-  levels in order, then the root ranges of the chosen level from the largest
-  down, which takes $O(\log^* N)$ expected time because the weights of
-  successive root ranges fall geometrically. This implementation instead looks
-  at every root range of every level on each sample. There is at most one root
-  range per level for each distinct binary exponent among the weights at that
-  level, so this is a handful of ranges unless the weights are spread over a
-  very wide range of magnitudes, and never more than about 2100 per level for
-  `f64` weights.
+- **Selecting a root range** (steps 1 and 2 of sampling) searches the root
+  ranges largest first, as the paper does, but over all levels at once and
+  without maintaining the total weight; see above. Each step of the search
+  finds the next root range by an ordered-set lookup per level, so costs
+  $O(L \log R)$ for $R$ root ranges rather than constant time.
 
 - **Finding a range's entry in the level above** during an update is done by
   searching the ranges of that level, rather than by following a stored pointer.
-  The same bound on the number of ranges applies.
+  There is at most one range per level for each distinct binary exponent among
+  the weights at that level, so this is a handful of ranges unless the weights
+  are spread over a very wide range of magnitudes, and never more than about
+  2100 for `f64` weights.
 
 - **Inserting and deleting elements.** The paper keeps $N$ fixed. Here, an
   element is deleted by setting its weight to zero, which removes it from its
@@ -289,13 +298,10 @@ Removal uses swap-remove to maintain O(1) operations:
 
 **Impact**: Up to 83% faster sampling for uniform distributions with 1000 elements.
 
-### 2. Gumbel-Max for Level/Range Selection
+### 2. Root Selection Without a Total
 
-Instead of explicit normalization and binary search, we use the Gumbel-max trick
-for selecting levels and root ranges. This:
-- Avoids computing total weights
-- Works in log space (no overflow)
-- Is numerically stable for extreme weight ranges
+Selecting a root range needs neither the total weight nor a pass over all the
+root ranges; see [Steps 1 and 2](#steps-1-and-2-select-a-root-range).
 
 ### 3. Incremental Range Totals
 

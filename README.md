@@ -111,12 +111,10 @@ The algorithm achieves sub-logarithmic time complexity through a tree structure
 where elements are partitioned by weight ranges. Key optimizations include:
 
 - $O(1)$ **random child access**: Dual Vec+HashMap storage for rejection sampling
-- **Gumbel-max trick**: Log-space sampling without normalization
+- **Largest-first root search**: Chooses a tree without totalling the weights
 - **Incremental range totals**: Running sums avoid redundant log-sum-exp computations
 
-The $O(\log^* N)$ bounds are the paper's. This implementation chooses which tree
-to sample from by looking at every root range, which adds a cost proportional to
-the number of distinct binary exponents among the weights; see
+Where the implementation differs from the paper is described in
 [docs/algorithm.md](docs/algorithm.md#differences-from-the-paper).
 
 ### Benchmarks
@@ -181,7 +179,7 @@ just bench      # Run benchmarks
 src/
   core/           # Pure Rust implementation
     mod.rs        # Module definitions, log-sum-exp
-    sampler.rs    # Sampling algorithm with Gumbel-max
+    sampler.rs    # Sampling algorithm
     range.rs      # Range data structure (O(1) random access)
     level.rs      # Level data structure
     tree.rs       # Immutable tree for sampling

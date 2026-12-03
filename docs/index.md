@@ -18,10 +18,9 @@ Dynamic Random Sampler implements the data structure from ["Dynamic Generation o
 
 **Space complexity:** O(N)
 
-These are the bounds of the paper's algorithm. Sampling here also looks at one
-root range per distinct binary exponent among the weights, and changing a weight
-is O(2^(log* N)) rather than amortized O(log* N) with the configuration the
-Python bindings use; see the [algorithm documentation](algorithm.md) for details.
+These are the bounds of the paper's algorithm. With the configuration the Python
+bindings use, changing a weight is O(2^(log* N)) rather than amortized O(log* N);
+see the [algorithm documentation](algorithm.md) for this and other differences.
 
 Where log* N is the [iterated logarithm](https://en.wikipedia.org/wiki/Iterated_logarithm) - the number of times you must apply log₂ to N before reaching ≤1. For all practical values of N (up to 2^65536), log* N ≤ 5, making operations effectively constant time.
 

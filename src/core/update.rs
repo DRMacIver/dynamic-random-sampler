@@ -180,9 +180,8 @@ impl MutableTree {
             {
                 // Lazy update: just update the weight in the current range
                 self.levels[0]
-                    .get_range_mut(old_range)
-                    .expect("a live element is always in its cached range")
-                    .update_child_weight(index, new_log_weight);
+                    .update_child_weight(old_range, index, new_log_weight)
+                    .expect("a live element is always in its cached range");
                 self.sync_parent_entry(1, old_range);
                 self.trim_empty_levels();
                 return true;
@@ -358,9 +357,8 @@ impl MutableTree {
                 if self.config.weight_in_tolerated_range(parent_range, total) =>
             {
                 self.levels[level_num]
-                    .get_range_mut(parent_range)
-                    .expect("find_child_range returned this range")
-                    .update_child_weight(child_idx, total);
+                    .update_child_weight(parent_range, child_idx, total)
+                    .expect("find_child_range returned this range");
                 self.sync_parent_entry(level_num + 1, parent_range);
             }
             (current, Some(total)) => {

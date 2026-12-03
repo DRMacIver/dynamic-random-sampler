@@ -8,11 +8,9 @@
 //! 2. From `$T_\ell$`, select a root range `$R_j$` with probability proportional to its weight
 //! 3. Walk down the tree from `R_j` using rejection sampling until reaching an element
 //!
-//! Steps 1 and 2 are done together, by a single scan over the root ranges of
-//! every level. The paper does them in constant time with lookup tables that
-//! depend on its word-RAM model; the scan instead takes time proportional to
-//! the number of root ranges, which is at most the number of distinct binary
-//! exponents among the weights at each level.
+//! Steps 1 and 2 are done together, by a search of the root ranges of every
+//! level from the largest range number down, which stops after a constant
+//! expected number of ranges because their weights fall geometrically.
 //!
 //! # Debug Features
 //!
@@ -42,8 +40,7 @@ const MAX_REJECTION_ITERATIONS: usize = 1_000_000;
 /// 2. Select root range `$R_j$` from `$T_\ell$` in proportion to its weight
 /// 3. Walk down from `R_j` using rejection sampling
 ///
-/// Expected time: `O(log* N)` for step 3, plus a scan of the root ranges
-/// for steps 1 and 2.
+/// Expected time: `O(log* N)`
 ///
 /// # Panics
 ///
@@ -78,6 +75,27 @@ pub(crate) fn sample_from_levels<R: Rng>(levels: &[Level], rng: &mut R) -> Optio
     walk_down(levels, level_num, range, rng)
 }
 
+/// A root range's position in the search order: its range number, then the
+/// index (in the slice of levels) of its level.
+type RootKey = (i32, usize);
+
+/// The root range that comes after `after` in the search order, which runs
+/// from the largest range number down, or the first if `after` is `None`.
+fn next_root(levels: &[Level], after: Option<RootKey>) -> Option<RootKey> {
+    levels
+        .iter()
+        .enumerate()
+        .filter_map(|(level_idx, level)| {
+            let range_number = match after {
+                None => level.largest_root_range_number(),
+                Some((j, after_idx)) if level_idx < after_idx => level.largest_root_at_most(j),
+                Some((j, _)) => level.largest_root_below(j),
+            };
+            range_number.map(|j| (j, level_idx))
+        })
+        .max()
+}
+
 /// Select a root range, from any level, with probability proportional to its
 /// total weight. Returns it with its (1-indexed) level number.
 ///
@@ -86,46 +104,83 @@ pub(crate) fn sample_from_levels<R: Rng>(levels: &[Level], rng: &mut R) -> Optio
 /// proportion to the range's weight is the same as choosing among all the
 /// root ranges in proportion to their weights.
 ///
-/// Uses the Gumbel-max trick: add independent `Gumbel(0, 1)` noise to the
-/// (natural) logarithm of each weight and take the largest. This works
-/// entirely in log space, so weights spanning the whole `f64` range cannot
-/// overflow or vanish.
+/// # Algorithm
 ///
-/// Note: the paper selects the root in constant time using lookup tables,
-/// which rely on its word-RAM model. This scans every root range instead, so
-/// takes time proportional to the number of root ranges: at most one per
-/// distinct binary exponent among the weights at each level.
+/// As in the paper, the root ranges are searched from the largest range
+/// number down, which is fast because their weights fall geometrically: a
+/// root range numbered `j` weighs less than `(d-1) * (2+b) * 2^(j-1)`, so all
+/// the root ranges numbered `j` or less weigh less than `tail_factor * 2^j`
+/// between them, where `tail_factor` is `(d-1) * (2+b)` times the number of
+/// levels.
+///
+/// The paper's search compares a uniform variate with cumulative weights
+/// divided by the total weight. To avoid maintaining the total, this instead
+/// decides for each root range in turn whether to stop there, which it must
+/// do with probability its weight over the weight of it and all the root
+/// ranges after it. That sum is not known either, but it is bounded: below by
+/// the weights of the ranges looked at so far, above by that plus the bound
+/// on everything after them. A uniform variate is compared against the
+/// bounds, which are tightened by looking at one more range at a time until
+/// they settle the comparison. The bounds close in geometrically, so this
+/// takes a constant expected number of steps (`O(log d)` of them), and the
+/// decision made is exactly the one the true sum would give.
+///
+/// All arithmetic is relative to the range number of the range being
+/// decided, so weights spanning the whole `f64` range cannot overflow.
 fn select_root_range<'a, R: Rng>(levels: &'a [Level], rng: &mut R) -> Option<(usize, &'a Range)> {
-    let mut best: Option<(usize, &'a Range)> = None;
-    let mut best_value = f64::NEG_INFINITY;
+    let config = levels.first()?.config();
+    #[allow(clippy::cast_precision_loss)] // Both are small
+    let tail_factor =
+        (levels.len() * (config.min_degree() - 1)) as f64 * (2.0 + config.tolerance());
+    let root_range = |(j, level_idx): RootKey| {
+        levels[level_idx]
+            .get_range(j)
+            .expect("root range numbers refer to existing ranges")
+    };
 
-    for (level_idx, level) in levels.iter().enumerate() {
-        for (_, range) in level.root_ranges() {
-            let log_weight = range.total_log_weight();
+    let mut candidate = next_root(levels, None)?;
+    loop {
+        let range = root_range(candidate);
+        let scale = f64::from(candidate.0);
+        // Weights here are relative to 2^scale.
+        let weight = (range.total_log_weight() - scale).exp2();
 
-            // Invariant: ranges in root_ranges() always have positive total weight
-            // (empty ranges are removed, and insert_child skips deleted elements)
-            debug_assert!(
-                log_weight != f64::NEG_INFINITY,
-                "Root range {} has zero total weight",
-                range.range_number()
-            );
+        // Invariant: root ranges always have positive total weight (empty
+        // ranges are removed, and insert_child skips deleted elements)
+        debug_assert!(
+            weight > 0.0,
+            "Root range {} has zero total weight",
+            range.range_number()
+        );
 
-            // Gumbel(0, 1) noise is -ln(-ln(U)) for U uniform on (0, 1).
-            let u: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
-            let gumbel = -(-u.ln()).ln();
-
-            // The weights are base-2 logarithms, so scale the noise to match.
-            let perturbed = gumbel.mul_add(std::f64::consts::LOG2_E, log_weight);
-
-            if best.is_none() || perturbed > best_value {
-                best_value = perturbed;
-                best = Some((level_idx + 1, range));
+        // Stop here if u * (weight of this and all later roots) < weight.
+        let u: f64 = rng.gen();
+        // Total weight of this range and those after it up to `last`.
+        let mut seen = weight;
+        let mut last = candidate;
+        let stop = loop {
+            let Some(next) = next_root(levels, Some(last)) else {
+                // Nothing further: the sum is exactly `seen`. For the last
+                // root of all that is its own weight, so it is always chosen.
+                break last == candidate || u * seen < weight;
+            };
+            let tail_bound = tail_factor * (f64::from(next.0) - scale).exp2();
+            if u * (seen + tail_bound) < weight {
+                break true;
             }
-        }
-    }
+            if u * seen >= weight {
+                break false;
+            }
+            seen += (root_range(next).total_log_weight() - scale).exp2();
+            last = next;
+        };
 
-    best
+        if stop {
+            return Some((candidate.1 + 1, range));
+        }
+        // Not stopping means a later root was seen, so there is a next one.
+        candidate = next_root(levels, Some(candidate))?;
+    }
 }
 
 /// Walk down from a range at a given level to select an element.

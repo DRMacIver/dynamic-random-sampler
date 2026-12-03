@@ -75,7 +75,7 @@ The implementation follows the "First Algorithm" from Section 2 of the paper:
 
 ### Key Operations
 
-- **sample()**: Pick a root range in proportion to its weight → walk down using rejection method
+- **sample()**: Pick a root range in proportion to its weight (searching largest first) → walk down using rejection method
 - **update(index, new_weight)**: Update element, propagate range changes up tree
 
 ### Python Bindings (PyO3)
@@ -92,8 +92,7 @@ from `python/dynamic_random_sampler/`:
 The first algorithm (Section 2) and the Section 4 tolerance factor and degree
 bound are implemented in `src/core/`. The Python bindings use the basic
 configuration (b = 0, d = 2). Known differences from the paper are listed in
-`docs/algorithm.md` under "Differences from the Paper"; the main one is that
-sampling scans every root range rather than searching them largest first.
+`docs/algorithm.md` under "Differences from the Paper".
 
 **Reference**: Matias, Vitter, Ni, "Dynamic Generation of Discrete Random
 Variates" (2003). The PDF is not checked in.
