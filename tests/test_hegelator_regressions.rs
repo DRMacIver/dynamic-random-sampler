@@ -616,3 +616,25 @@ fn extreme_log_weights_sample_correctly() {
         assert!((9_500..10_500).contains(&even), "{even}");
     }
 }
+
+/// Bug 1002852: a deleted element is in no range, so giving it any weight
+/// moves it into one, and deleting a live element takes it out of one.
+#[test]
+fn deleted_elements_need_a_parent_change() {
+    let deleted = f64::NEG_INFINITY;
+    for config in [OptimizationConfig::basic(), OptimizationConfig::optimized()] {
+        let tree = MutableTree::with_config(vec![0.0, deleted, -3e9], config);
+        for x in [0.0, 3e9, -2e9, -2_147_483_648.0, -3e9, -1e300, f64::MIN] {
+            assert!(tree.would_require_parent_change(1, x), "{x:e}");
+        }
+        // Deleting a deleted element changes nothing.
+        assert!(!tree.would_require_parent_change(1, deleted));
+        // Deleting a live element does, even one in the lowest range.
+        assert!(tree.would_require_parent_change(0, deleted));
+        assert!(tree.would_require_parent_change(2, deleted));
+        // A live element in the lowest range stays there however small.
+        assert!(!tree.would_require_parent_change(2, -1e300));
+        assert!(tree.would_require_parent_change(2, 0.0));
+        assert!(!tree.would_require_parent_change(9, 0.0));
+    }
+}

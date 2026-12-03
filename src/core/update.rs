@@ -229,10 +229,20 @@ impl MutableTree {
     /// Check if a weight change would require a parent change for the element.
     ///
     /// With tolerance b, changes smaller than `$b \cdot 2^{j-1}$` won't trigger parent changes.
+    ///
+    /// A deleted element is in no range, so giving it any weight is such a
+    /// change, as is deleting an element that has one. Returns `false` if
+    /// the index is out of bounds.
     #[must_use]
     pub fn would_require_parent_change(&self, index: usize, new_log_weight: f64) -> bool {
         if index >= self.element_ranges.len() {
             return false;
+        }
+        // Entering or leaving a range, or neither: the range numbers do not
+        // come into it, and a deleted element's is only a placeholder.
+        let deleted = self.is_deleted(index);
+        if deleted || is_deleted_weight(new_log_weight) {
+            return deleted != is_deleted_weight(new_log_weight);
         }
         let current_range = self.element_ranges[index];
         !self
