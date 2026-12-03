@@ -199,7 +199,7 @@ pub fn dump_range_state(range: &crate::core::Range) {
     let degree = range.degree();
     let is_empty = range.is_empty();
     let total_lw = range.total_log_weight();
-    let upper_bound = 2.0_f64.powi(range_num);
+    let upper_bound = f64::from(range_num).exp2();
     eprintln!("[DEBUG] Range {range_num} state:");
     eprintln!("  - degree: {degree}");
     eprintln!("  - is_empty: {is_empty}");

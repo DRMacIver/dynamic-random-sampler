@@ -24,6 +24,8 @@
 //! The paper also notes that in practice b = 0 and d = 2 (no optimizations)
 //! are probably good enough; that is what [`OptimizationConfig::basic`] gives.
 
+use crate::core::{range_lower_log, range_upper_log};
+
 /// Configuration for the Section 4 optimizations.
 ///
 /// Default configuration uses the paper's recommended values of b = 0.4 and d = 32.
@@ -143,14 +145,19 @@ impl OptimizationConfig {
     ///
     /// With tolerance b, range j accepts weights from `$[(1-b) \cdot 2^{j-1}, (2+b) \cdot 2^{j-1})$`.
     /// In log space: `$\log_2((1-b) \cdot 2^{j-1}) = \log_2(1-b) + j - 1$`
+    ///
+    /// The lowest range has no lower bound: see
+    /// [`MIN_RANGE_NUMBER`](crate::core::MIN_RANGE_NUMBER).
     #[inline]
     #[must_use]
     pub fn tolerated_lower_log(&self, range_number: i32) -> f64 {
-        let j = f64::from(range_number);
+        // `NEG_INFINITY` for the open-ended lowest range, with or without
+        // tolerance.
+        let lower = range_lower_log(range_number);
         if self.tolerance == 0.0 {
-            j - 1.0
+            lower
         } else {
-            (1.0 - self.tolerance).log2() + j - 1.0
+            (1.0 - self.tolerance).log2() + lower
         }
     }
 
@@ -158,14 +165,19 @@ impl OptimizationConfig {
     ///
     /// With tolerance b, range j accepts weights up to `$(2+b) \cdot 2^{j-1}$`.
     /// In log space: `$\log_2((2+b) \cdot 2^{j-1}) = \log_2(2+b) + j - 1$`
+    ///
+    /// The highest range has no upper bound: see
+    /// [`MAX_RANGE_NUMBER`](crate::core::MAX_RANGE_NUMBER).
     #[inline]
     #[must_use]
     pub fn tolerated_upper_log(&self, range_number: i32) -> f64 {
-        let j = f64::from(range_number);
+        // `INFINITY` for the open-ended highest range, with or without
+        // tolerance.
+        let upper = range_upper_log(range_number);
         if self.tolerance == 0.0 {
-            j
+            upper
         } else {
-            (2.0 + self.tolerance).log2() + j - 1.0
+            (2.0 + self.tolerance).log2() + upper - 1.0
         }
     }
 

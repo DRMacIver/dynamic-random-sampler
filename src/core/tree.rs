@@ -75,8 +75,13 @@ impl Tree {
     /// 3. Continue until no ranges have degree >= `min_degree`
     ///
     /// # Arguments
-    /// * `log_weights` - The `$\log_2$` of each element's weight
+    /// * `log_weights` - The `$\log_2$` of each element's weight: any finite
+    ///   number, or `NEG_INFINITY` for an element of weight zero
     /// * `config` - The optimization configuration
+    ///
+    /// # Panics
+    ///
+    /// Panics if a log-weight is NaN or positive infinity.
     #[must_use]
     pub fn with_config(log_weights: Vec<f64>, config: OptimizationConfig) -> Self {
         let levels = build_levels(&log_weights, config);
@@ -196,16 +201,21 @@ impl Tree {
 ///
 /// Level 1 holds the elements in ranges according to their weights; each
 /// further level holds the non-root ranges of the level below, according to
-/// their total weights. There are no levels if there are no elements.
+/// their total weights. There are no levels if no element has positive
+/// weight, since then there are no ranges.
+///
+/// # Panics
+///
+/// Panics if a log-weight is NaN or positive infinity.
 pub(crate) fn build_levels(log_weights: &[f64], config: OptimizationConfig) -> Vec<Level> {
     let mut levels = Vec::new();
-    if log_weights.is_empty() {
-        return levels;
-    }
 
     let mut elements = Level::with_config(1, config);
     for (idx, &log_weight) in log_weights.iter().enumerate() {
         elements.insert_child(idx, log_weight);
+    }
+    if elements.is_empty() {
+        return levels;
     }
     levels.push(elements);
 

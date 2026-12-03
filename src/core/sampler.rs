@@ -25,7 +25,7 @@ use rand::Rng;
 use crate::core::debug::dump_range_state;
 use crate::core::debug::{IterationCounter, TimeoutGuard};
 use crate::core::tree::child_range_number;
-use crate::core::{Level, Range, Tree};
+use crate::core::{is_open_ended_range, Level, Range, Tree, MAX_RANGE_NUMBER};
 
 /// Maximum iterations for rejection sampling before considering it stuck.
 /// This is a safety limit - normal operation should never approach this.
@@ -127,6 +127,12 @@ fn next_root(levels: &[Level], after: Option<RootKey>) -> Option<RootKey> {
 ///
 /// All arithmetic is relative to the range number of the range being
 /// decided, so weights spanning the whole `f64` range cannot overflow.
+///
+/// The two open-ended ranges need care, since their weights may be any
+/// distance from `2^j`. Arithmetic for one of them is relative to its own
+/// weight instead, and there is no bound on the weight of the root ranges
+/// numbered [`MAX_RANGE_NUMBER`] (one level may have one each), so those are
+/// always looked at.
 fn select_root_range<'a, R: Rng>(levels: &'a [Level], rng: &mut R) -> Option<(usize, &'a Range)> {
     let config = levels.first()?.config();
     #[allow(clippy::cast_precision_loss)] // Both are small
@@ -141,7 +147,11 @@ fn select_root_range<'a, R: Rng>(levels: &'a [Level], rng: &mut R) -> Option<(us
     let mut candidate = next_root(levels, None)?;
     loop {
         let range = root_range(candidate);
-        let scale = f64::from(candidate.0);
+        let scale = if is_open_ended_range(candidate.0) {
+            range.total_log_weight()
+        } else {
+            f64::from(candidate.0)
+        };
         // Weights here are relative to 2^scale.
         let weight = (range.total_log_weight() - scale).exp2();
 
@@ -164,7 +174,11 @@ fn select_root_range<'a, R: Rng>(levels: &'a [Level], rng: &mut R) -> Option<(us
                 // root of all that is its own weight, so it is always chosen.
                 break last == candidate || u * seen < weight;
             };
-            let tail_bound = tail_factor * (f64::from(next.0) - scale).exp2();
+            let tail_bound = if next.0 == MAX_RANGE_NUMBER {
+                f64::INFINITY
+            } else {
+                tail_factor * (f64::from(next.0) - scale).exp2()
+            };
             if u * (seen + tail_bound) < weight {
                 break true;
             }
@@ -285,7 +299,19 @@ fn sample_from_range<R: Rng>(level: &Level, range: &Range, rng: &mut R) -> Optio
     // the bound must be the top of the tolerated interval, not of the nominal
     // one: otherwise such children would be accepted with probability capped
     // at 1 and so sampled less often than their weight warrants.
-    let log_upper_bound = level.config().tolerated_upper_log(j);
+    //
+    // The open-ended ranges have no useful bound of their own (none at all
+    // above, and one that may be arbitrarily far above the weights below),
+    // so the largest weight in the range is used. Finding it takes time
+    // linear in the degree, but only for log-weights beyond `i32`.
+    let log_upper_bound = if is_open_ended_range(j) {
+        range
+            .children()
+            .map(|(_, log_weight)| log_weight)
+            .fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        level.config().tolerated_upper_log(j)
+    };
 
     // Debug assertions about the range state
     debug_assert!(
