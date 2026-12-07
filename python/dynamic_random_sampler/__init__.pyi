@@ -5,8 +5,10 @@ implementing the algorithm from "Dynamic Generation of Discrete Random Variates"
 by Matias, Vitter, and Ni (1993/2003).
 """
 
-from collections.abc import Iterable, Iterator
-from typing import overload
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TypeVar, overload
+
+_T = TypeVar("_T")
 
 __version__: str
 
@@ -152,6 +154,9 @@ class SamplerList:
     def sort(self, *, reverse: bool = False) -> None:
         """Sort elements in place.
 
+        Like ``list.sort``, the sort is stable in either direction: equal
+        weights (0.0 and -0.0) keep their original order.
+
         Args:
             reverse: If True, sort in descending order (keyword-only).
         """
@@ -260,7 +265,11 @@ class SamplerList:
         ...
 
     def __iter__(self) -> Iterator[float]:
-        """Return an iterator over all weights."""
+        """Return an iterator over all weights.
+
+        Like a list's, the iterator reads the sampler as it goes, so it
+        sees changes made after it was created.
+        """
         ...
 
     def __repr__(self) -> str:
@@ -309,14 +318,15 @@ class SamplerDict:
 
     def __init__(
         self,
-        weights: dict[str, float] | None = None,
+        weights: Mapping[str, float] | None = None,
         *,
         seed: int | None = None,
     ) -> None:
         """Create a new SamplerDict with optional initial weights.
 
         Args:
-            weights: Optional dictionary of key-weight pairs.
+            weights: Optional mapping of keys to weights: a dict, another
+                SamplerDict, or any other mapping.
             seed: Optional seed for the random number generator (keyword-only).
         """
         ...
@@ -368,25 +378,32 @@ class SamplerDict:
         """
         ...
 
-    def pop(self, key: str) -> float:
+    @overload
+    def pop(self, key: str, /) -> float: ...
+    @overload
+    def pop(self, key: str, default: _T, /) -> float | _T: ...
+    def pop(self, key: str, default: _T = ..., /) -> float | _T:
         """Remove and return the weight for a key.
 
         Args:
             key: The key to remove.
+            default: Value to return if the key is not present.
 
         Returns:
-            The removed weight value.
+            The removed weight value, or the default if the key is not
+            present and a default was given.
 
         Raises:
-            KeyError: If the key is not present.
+            KeyError: If the key is not present and no default was given.
         """
         ...
 
-    def update(self, other: dict[str, float]) -> None:
-        """Update the dictionary with key-weight pairs from another dict.
+    def update(self, other: Mapping[str, float]) -> None:
+        """Update the dictionary with key-weight pairs from another mapping.
 
         Args:
-            other: Dictionary of key-weight pairs to add/update.
+            other: Mapping of keys to weights to add/update: a dict,
+                another SamplerDict, or any other mapping.
 
         Raises:
             ValueError: If any weight is invalid. The dictionary is then
@@ -583,7 +600,8 @@ def _likelihood_test(
     5. Return two-tailed p-value
 
     Args:
-        initial_weights: Initial list of positive weights.
+        initial_weights: Initial list of non-negative, finite weights,
+            not all zero.
         num_samples: Number of samples to take (must be >= 100).
         assignments: List of (sample_index, weight_index, new_weight) tuples.
             Each assignment specifies that right before sample `sample_index`,
@@ -596,7 +614,8 @@ def _likelihood_test(
 
     Raises:
         ValueError: If num_samples < 100.
-        ValueError: If initial_weights is empty or all zero.
+        ValueError: If initial_weights is empty or all zero, or has a
+            negative, infinite or NaN weight.
         ValueError: If any assignment has sample_index >= num_samples.
         ValueError: If any assignment has invalid weight.
     """

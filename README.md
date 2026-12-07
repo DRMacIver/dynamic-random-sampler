@@ -102,6 +102,8 @@ wd.values()             # List of weights
 wd.items()              # List of (key, weight) tuples
 wd.get("missing", 0.0)  # Get with default
 wd.pop("apple")         # Remove and return weight
+wd.pop("missing", 0.0)  # Pop with default
+wd.update({"kiwi": 1.0})  # Update from any mapping
 wd.clear()              # Remove all keys
 ```
 

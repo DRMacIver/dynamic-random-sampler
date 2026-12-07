@@ -9,7 +9,8 @@ import math
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -256,9 +257,11 @@ def test_extend_with_self() -> None:
     assert list(s) == [1.0, 2.0, 1.0, 2.0]
 
 
-@pytest.mark.parametrize("i", [2**62, 2**63, -(2**63) - 1, 2**200])
+@pytest.mark.parametrize(
+    "i", [2**62, 2**63, -(2**63) + 1, -(2**63), -(2**63) - 1, 2**200]
+)
 def test_big_int_index(i: int) -> None:
-    """Bug 1002296: an index too large for a machine word is out of bounds."""
+    """Bugs 1002296, 1002816: a huge index, of either sign, is out of bounds."""
     s: Any = SamplerList([1.0, 2.0])
     with pytest.raises(IndexError):
         s[i]
@@ -301,3 +304,107 @@ def test_weight_readback_is_exact() -> None:
     del d["apple"]
     assert d.items() == [("pear", 0.1)]
     assert d.pop("pear") == 0.1
+
+
+def test_iterator_sees_later_changes() -> None:
+    """Bug 1002812: an iterator reads the sampler as it goes, as list's does."""
+    for make in (list, SamplerList):
+        s: Any = make([1.0, 2.0, 3.0])
+        it = iter(s)
+        assert next(it) == 1.0
+        s[1] = 0.0
+        assert next(it) == 0.0
+
+        s = make([1.0, 2.0, 3.0])
+        it = iter(s)
+        s.append(4.0)
+        assert list(it) == [1.0, 2.0, 3.0, 4.0]
+
+        s = make([1.0, 2.0, 3.0])
+        it = iter(s)
+        s.pop()
+        assert list(it) == [1.0, 2.0]
+
+        # Once exhausted, an iterator stays exhausted.
+        s = make([1.0])
+        it = iter(s)
+        assert list(it) == [1.0]
+        s.append(2.0)
+        assert list(it) == []
+        assert iter(it) is it
+
+
+def test_iterating_while_appending_terminates_like_list() -> None:
+    """Bug 1002812: a loop that changes the sampler sees current weights."""
+    s: Any = SamplerList([1.0, 2.0, 3.0])
+    seen: list[float] = []
+    for i, w in enumerate(s):
+        seen.append(w)
+        if i + 1 < len(s):
+            s[i + 1] = 0.0
+    assert seen == [1.0, 0.0, 0.0]
+
+
+def test_dict_pop_with_default() -> None:
+    """Bug 1002813: pop(key, default) returns the default for a missing key."""
+    s: Any = SamplerDict({"a": 1.0, "b": 2.0})
+    assert s.pop("x", 0.0) == 0.0
+    assert s.pop("x", None) is None
+    assert s.pop("x", "missing") == "missing"
+    assert s.pop("a", 0.0) == 1.0
+    assert list(s) == ["b"]
+    with pytest.raises(KeyError):
+        s.pop("a")
+    with pytest.raises(TypeError):
+        s.pop("b", 1.0, 2.0)
+    with pytest.raises(TypeError):
+        s.pop()
+    assert s.pop("b") == 2.0
+    assert len(s) == 0
+
+
+def test_dict_update_from_any_mapping() -> None:
+    """Bug 1002814: update() and the constructor take any mapping."""
+    d: Any = SamplerDict({"a": 1.0})
+    other: Any = SamplerDict({"b": 2.0, "a": 3.0})
+    assert isinstance(d, MutableMapping)
+    d.update(other)
+    assert d.items() == [("a", 3.0), ("b", 2.0)]
+    d.update(MappingProxyType({"c": 4.0}))
+    assert d.items() == [("a", 3.0), ("b", 2.0), ("c", 4.0)]
+
+    # Updating from itself changes nothing.
+    d.update(d)
+    assert d.items() == [("a", 3.0), ("b", 2.0), ("c", 4.0)]
+
+    copy: Any = SamplerDict(d, seed=1)
+    assert copy.items() == d.items()
+    assert SamplerDict(MappingProxyType({"z": 1.0})).items() == [("z", 1.0)]
+
+    # A mapping with an invalid weight is refused whole.
+    with pytest.raises(ValueError, match="non-negative"):
+        d.update(MappingProxyType({"q": 1.0, "r": -1.0}))
+    with pytest.raises(TypeError):
+        d.update(MappingProxyType({"q": "heavy"}))
+    with pytest.raises(TypeError):
+        d.update(MappingProxyType({1: 1.0}))
+    assert d.keys() == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("weights", [[0.0, -0.0], [-0.0, 0.0], [2.0, 0.0, -0.0, 2.0]])
+def test_sort_reverse_is_stable(weights: list[float]) -> None:
+    """Bug 1002815: sort(reverse=True) keeps equal weights in order, as list's does."""
+    for reverse in (False, True):
+        expected = sorted(weights, reverse=reverse)
+        s: Any = SamplerList(weights)
+        s.sort(reverse=reverse)
+        assert [(w, math.copysign(1.0, w)) for w in s] == [
+            (w, math.copysign(1.0, w)) for w in expected
+        ]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), -1.0])
+def test_likelihood_test_rejects_invalid_initial_weight(bad: float) -> None:
+    """Bug 1002824: an invalid initial weight is a ValueError, not a panic."""
+    with pytest.raises(ValueError, match="initial weight"):
+        _likelihood_test([1.0, bad], 1000, [], seed=1)

@@ -44,7 +44,14 @@ impl ChiSquaredResult {
 ///
 /// # Returns
 ///
-/// A `ChiSquaredResult` containing the test results.
+/// A `ChiSquaredResult` containing the test results. If any sample was
+/// observed in a category of weight zero, which the expected distribution
+/// rules out, the statistic is infinite and the p-value zero.
+///
+/// # Panics
+///
+/// Panics if `observed` and `weights` differ in length or are empty, if a
+/// weight is negative, infinite or NaN, or if no weight is positive.
 #[must_use]
 pub fn chi_squared_from_counts(
     observed: &[usize],
@@ -59,6 +66,10 @@ pub fn chi_squared_from_counts(
 
     let n = weights.len();
     assert!(n > 0, "cannot test empty distribution");
+    assert!(
+        weights.iter().all(|&w| w.is_finite() && w >= 0.0),
+        "weights must be finite and non-negative"
+    );
 
     // Normalize weights to get expected probabilities. Scale by the largest
     // weight first so that the total cannot overflow.
@@ -75,6 +86,9 @@ pub fn chi_squared_from_counts(
         if expected > 0.0 {
             let diff = obs as f64 - expected;
             chi_squared += (diff * diff) / expected;
+        } else if obs > 0 {
+            // A sample where none can be: no fit at all.
+            chi_squared = f64::INFINITY;
         }
     }
 
@@ -127,6 +141,62 @@ pub struct Assignment {
     pub new_weight: f64,
 }
 
+/// The distribution of the log-likelihood (natural log) of one sample drawn
+/// with the given `$\log_2$` probabilities.
+///
+/// With probabilities `p_i`, the log-likelihood `log P(J)` of a sample `J` has
+/// - mean `E[log P(J)] = Σ p_i * log p_i` (the negative entropy), and
+/// - variance `Var[log P(J)] = Σ p_i * (log p_i - E[log P(J)])^2`.
+///
+/// Both are computed from the log-probabilities relative to the largest of
+/// them. The differences are then exact when weights are equal, so equal
+/// weights give a variance of exactly zero, and accurate when they are nearly
+/// equal, where the difference between the second moment and the squared mean
+/// would be all rounding error.
+struct LogLikelihoodMoments {
+    /// The largest `$\log_2$` probability, which the mean is relative to.
+    reference: f64,
+    /// The mean `$\log_2$` probability, less `reference`.
+    mean_offset: f64,
+    /// The mean log-likelihood.
+    mean: f64,
+    /// The variance of the log-likelihood.
+    variance: f64,
+}
+
+impl LogLikelihoodMoments {
+    fn new(log_probs: &[f64]) -> Self {
+        let live = || log_probs.iter().copied().filter(|lp| lp.is_finite());
+
+        let reference = live().fold(f64::NEG_INFINITY, f64::max);
+        // The probabilities sum to one only up to rounding, so normalise.
+        let total_p: f64 = live().map(f64::exp2).sum();
+        let mean_offset = live()
+            .map(|log_p| log_p.exp2() * (log_p - reference))
+            .sum::<f64>()
+            / total_p;
+
+        let mut moments = Self {
+            reference,
+            mean_offset,
+            mean: (reference + mean_offset) * std::f64::consts::LN_2,
+            variance: 0.0,
+        };
+        moments.variance = live()
+            .map(|log_p| log_p.exp2() * moments.deviation(log_p).powi(2))
+            .sum::<f64>()
+            / total_p;
+        moments
+    }
+
+    /// How far the log-likelihood of a sample of the given `$\log_2$`
+    /// probability is from the mean. Exactly zero when all the probabilities
+    /// are equal.
+    fn deviation(&self, log_p: f64) -> f64 {
+        (log_p - self.reference - self.mean_offset) * std::f64::consts::LN_2
+    }
+}
+
 /// Performs a likelihood-based statistical test on a sampler.
 ///
 /// This test verifies that the sampler produces samples according to the
@@ -145,7 +215,8 @@ pub struct Assignment {
 ///
 /// # Arguments
 ///
-/// * `initial_weights` - Initial weights (linear space, must be positive and not all zero)
+/// * `initial_weights` - Initial weights (linear space, finite and not all zero;
+///   an element with a zero or negative weight is never sampled)
 /// * `num_samples` - Number of samples to take (must be >= 100)
 /// * `assignments` - Assignments to apply (sorted by sample_index internally)
 /// * `rng` - Random number generator
@@ -161,7 +232,8 @@ pub struct Assignment {
 ///
 /// # Panics
 ///
-/// Panics if num_samples < 100 or if initial_weights is empty or all zero.
+/// Panics if num_samples < 100, if initial_weights is empty or all zero, or
+/// if an initial or assigned weight is infinite or NaN.
 pub fn likelihood_test<R: rand::Rng>(
     initial_weights: &[f64],
     num_samples: usize,
@@ -178,6 +250,13 @@ pub fn likelihood_test<R: rand::Rng>(
     assert!(
         initial_weights.iter().any(|&w| w > 0.0),
         "at least one weight must be positive"
+    );
+    assert!(
+        initial_weights
+            .iter()
+            .chain(assignments.iter().map(|a| &a.new_weight))
+            .all(|w| w.is_finite()),
+        "weights must be finite"
     );
 
     // Convert to log space
@@ -203,6 +282,11 @@ pub fn likelihood_test<R: rand::Rng>(
     let mut total_log_likelihood = 0.0;
     let mut expected_mean = 0.0;
     let mut expected_variance = 0.0;
+    // The sum over the samples of how far each one's log-likelihood is from
+    // its expectation. This is what the test statistic is made from: taking
+    // the difference of the two totals instead would lose it to rounding
+    // whenever it is small beside them.
+    let mut total_deviation = 0.0;
 
     for sample_i in 0..num_samples {
         // Apply any assignments for this sample index
@@ -232,49 +316,32 @@ pub fn likelihood_test<R: rand::Rng>(
         // Get current log probabilities
         let log_probs = tree.log_probabilities();
 
-        // Compute expected mean and variance for this sample
-        // E[log P(J)] = Σ p_i * log p_i (negative entropy)
-        // Var[log P(J)] = E[(log P(J))^2] - E[log P(J)]^2
-        let mut sample_mean = 0.0;
-        let mut sample_second_moment = 0.0;
-
-        for &log_p in &log_probs {
-            if log_p.is_finite() {
-                let p = log_p.exp2(); // Convert from log2 to probability
-                let log_p_nat = log_p * std::f64::consts::LN_2; // Convert to natural log
-                sample_mean = p.mul_add(log_p_nat, sample_mean);
-                sample_second_moment = (p * log_p_nat).mul_add(log_p_nat, sample_second_moment);
-            }
-        }
-
-        let sample_variance = sample_mean.mul_add(-sample_mean, sample_second_moment);
-
-        expected_mean += sample_mean;
-        expected_variance += sample_variance.max(0.0); // Ensure non-negative due to numerical issues
+        // The mean and variance of this sample's log-likelihood
+        let moments = LogLikelihoodMoments::new(&log_probs);
+        expected_mean += moments.mean;
+        expected_variance += moments.variance;
 
         // Take a sample
         let sampled_idx = tree
             .sample(rng)
             .ok_or("all weights became zero during test")?;
 
-        // Record log-likelihood (in natural log)
+        // Record log-likelihood (in natural log). It is infinite only if the
+        // sampler returns a zero-weight element.
         let log_p = log_probs[sampled_idx];
-        let log_p_nat = if log_p.is_finite() {
-            log_p * std::f64::consts::LN_2
-        } else {
-            f64::NEG_INFINITY // coverage: acceptable - only reachable if the sampler returns a zero-weight element
-        };
-        total_log_likelihood += log_p_nat;
+        total_log_likelihood = log_p.mul_add(std::f64::consts::LN_2, total_log_likelihood);
+        total_deviation += moments.deviation(log_p);
     }
 
     // Compute z-score
     let std_dev = expected_variance.sqrt();
     let z_score = if std_dev > 0.0 {
-        (total_log_likelihood - expected_mean) / std_dev
+        total_deviation / std_dev
     } else {
         // If variance is zero, all samples have the same probability
         // In this case, observed should equal expected
-        if (total_log_likelihood - expected_mean).abs() < 1e-10 {
+        #[allow(clippy::float_cmp)] // Exactly zero unless an impossible element was sampled
+        if total_deviation == 0.0 {
             0.0
         } else {
             f64::INFINITY // coverage: acceptable - only reachable if the sampler returns a zero-weight element
@@ -297,9 +364,13 @@ pub fn likelihood_test<R: rand::Rng>(
 
 /// Chi-squared survival function (1 - CDF).
 ///
-/// Returns P(X > x) where X follows a chi-squared distribution with k degrees of freedom.
+/// Returns P(X > x) where X follows a chi-squared distribution with k degrees of freedom,
+/// or NaN if x is NaN.
 #[must_use]
 pub fn chi_squared_sf(x: f64, k: usize) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     // Halve first: the smallest positive number halves to zero.
     let z = x / 2.0;
     if z <= 0.0 {
@@ -332,9 +403,23 @@ fn regularized_gamma_p(a: f64, x: f64) -> f64 {
     }
 }
 
+/// The most terms to take of the series or continued fraction for the
+/// incomplete gamma function with parameter `a`.
+///
+/// Both converge slowest where `x` is near `a`, and there need a number of
+/// terms in proportion to `sqrt(a)`: the terms of the series are
+/// `x^n / ((a+1)...(a+n))`, about `exp(-n^2 / 2a)` when `x` is `a`, which
+/// takes `n` of about `8 * sqrt(a)` to fall below the `1e-14` asked for.
+fn max_gamma_iterations(a: f64) -> u32 {
+    // Saturates for an absurdly large `a`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = (20.0 * a.sqrt()) as u32;
+    scaled.saturating_add(200)
+}
+
 /// Series expansion for regularized incomplete gamma function.
 fn gamma_series(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
+    let max_iter = max_gamma_iterations(a);
     let eps = 1e-14;
 
     let gln = ln_gamma(a);
@@ -359,7 +444,7 @@ fn gamma_series(a: f64, x: f64) -> f64 {
 /// that are extremely difficult to trigger but are necessary for numerical stability.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn gamma_cf(a: f64, x: f64) -> f64 {
-    let max_iter = 200;
+    let max_iter = max_gamma_iterations(a);
     let eps = 1e-14;
     let fpmin = 1e-300;
 

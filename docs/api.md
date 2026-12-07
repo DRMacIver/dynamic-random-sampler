@@ -220,7 +220,8 @@ len(sampler)  # 3
 __iter__() -> Iterator[float]
 ```
 
-Return an iterator over all weights.
+Return an iterator over all weights. Like a list's, the iterator reads the
+sampler as it goes, so it sees changes made after it was created.
 
 **Example:**
 
@@ -446,7 +447,8 @@ weights = sampler.copy()  # [1.0, 2.0, 3.0]
 sort(*, reverse: bool = False) -> None
 ```
 
-Sort elements in place.
+Sort elements in place. Like `list.sort`, the sort is stable in either
+direction.
 
 **Parameters:**
 
@@ -528,14 +530,15 @@ Keys are strings. Values are non-negative floats representing weights. The `samp
 ### Constructor
 
 ```python
-SamplerDict(weights: dict[str, float] | None = None, *, seed: int | None = None)
+SamplerDict(weights: Mapping[str, float] | None = None, *, seed: int | None = None)
 ```
 
 Create a new `SamplerDict` with optional initial weights.
 
 **Parameters:**
 
-- `weights` - Optional dictionary of key-weight pairs
+- `weights` - Optional mapping of keys to weights: a dict, another
+  `SamplerDict`, or any other mapping
 - `seed` - Optional seed for the random number generator (keyword-only)
 
 **Example:**
@@ -724,23 +727,26 @@ Get the weight for a key, or a default value if not present.
 
 ```python
 pop(key: str) -> float
+pop(key: str, default: T) -> float | T
 ```
 
-Remove and return the weight for a key.
+Remove and return the weight for a key. If the key is not present, return
+`default` if one was given.
 
 **Raises:**
 
-- `KeyError` - If the key is not present
+- `KeyError` - If the key is not present and no default was given
 
 ---
 
 #### update
 
 ```python
-update(other: dict[str, float]) -> None
+update(other: Mapping[str, float]) -> None
 ```
 
-Update the dictionary with key-weight pairs from another dict.
+Update the dictionary with key-weight pairs from another mapping: a dict,
+another `SamplerDict`, or any other mapping.
 
 **Raises:**
 

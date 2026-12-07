@@ -281,6 +281,15 @@ Space complexity: $O(N)$
   on the weights themselves. Sums of weights are therefore subject to
   floating-point rounding.
 
+- **Range numbers are bounded.** They are 32-bit integers, and a log-weight
+  given to the Rust core directly can be any finite number, so the lowest and
+  highest ranges are open-ended: they hold every weight below $2^{-2^{31}+1}$
+  and every weight of at least $2^{2^{31}-2}$. Weights in the same one of these
+  ranges need not be within a factor of two of each other, so sampling from one
+  uses its largest weight as the bound for the rejection method, which takes
+  time linear in the number of elements in it. No `f64` weight is anywhere near
+  either range, so the Python bindings never use them.
+
 ## Optimizations Implemented
 
 ### 1. O(1) Random Child Access
